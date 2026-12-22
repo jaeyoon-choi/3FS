@@ -53,6 +53,7 @@
 #include "SessionlessSuffixes.h"
 #include "UserConfig.h"
 #include "UserOpens.h"
+#include "WriteErrors.h"
 #include "client/meta/MetaClientImpl.h"
 #include "client/mgmtd/MgmtdClientForClient.h"
 #include "client/storage/StorageClient.h"
@@ -342,6 +343,7 @@ struct RcInode {
   folly::coro::Mutex syncMtx;
   std::shared_ptr<InodeWriteBuf> writeBuf;
   //  folly::atomic_shared_ptr<InodeWriteBuf> writeBuf;
+  WriteErrors writeErrors;
 
   CoroSynchronized<DynamicAttr> dynamicAttr;
   folly::coro::Mutex extendStripeLock;
@@ -587,6 +589,8 @@ struct FileHandle {
   bool fopenDirectIo = false;
   // This open in rcinode->userOpens.
   std::shared_ptr<void> userOpen{};
+  // What this open has reported of rcinode->writeErrors.
+  WriteErrors::Cursor writeErrors{};
 };
 
 struct DirHandle {

@@ -363,13 +363,15 @@ void prepareFileOpen(const UserInfo &user,
   auto readSession = d.config->read_sessions().enable() ? d.readSessions.pin(inode->inode.load()->inode.id)
                                                         : ReadSessionRegistry::Pin{};
   auto userOpen = inode->userOpens.open(user.uid, fi.flags);
+  auto writeErrors = inode->writeErrors.open();
   fi.fh = (uintptr_t)(new FileHandle{std::move(inode),
                                      (bool)(fi.flags & O_DIRECT),
                                      std::move(lease),
                                      nullptr,
                                      std::move(readSession),
                                      (bool)fi.direct_io,
-                                     std::move(userOpen)});
+                                     std::move(userOpen),
+                                     writeErrors});
   fi.parallel_direct_writes = true;
   fi.keep_cache = config.file_keep_cache();
 }
@@ -510,8 +512,13 @@ CoTryTask<uint64_t> flushWriteBuffer(const flat::UserInfo &user,
                                      bool keepOnFailure) {
   BufferFlush flush{.ackedEnd = ackedEnd, .dropOnFailure = !keepOnFailure, .pendingFinish = wb.pendingFinish};
   auto res = co_await flushBuf(user, pi, wb.off, *wb.memh, wb.len, true, &flush);
-  if (res.hasError() && keepOnFailure) {
-    CO_RETURN_ERROR(res);
+  if (res.hasError()) {
+    if (keepOnFailure) {
+      CO_RETURN_ERROR(res);
+    }
+    if (ackedEnd) {
+      pi->writeErrors.record(res.error());
+    }
   }
   wb.len = 0;
   wb.pendingFinish = 0;
@@ -519,16 +526,16 @@ CoTryTask<uint64_t> flushWriteBuffer(const flat::UserInfo &user,
   co_return flush.truncateVer;
 }
 
-// As above, dropping the buffer on failure and replying the error.
+// As above, replying the error on failure.
 CoTask<std::optional<uint64_t>> flushWriteBuffer(fuse_req_t req,
                                                  const std::shared_ptr<RcInode> &pi,
                                                  InodeWriteBuf &wb,
                                                  uint64_t ackedEnd,
-                                                 MetadataRequestObserver::Ticket *observation = nullptr) {
+                                                 bool keepOnFailure) {
   auto userInfo = d.requestUserInfo(req);
-  auto result = co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, wb, ackedEnd, false));
+  auto result = co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, wb, ackedEnd, keepOnFailure));
   if (result.hasError()) {
-    handle_error(req, result, false, observation);
+    handle_error(req, result);
     co_return std::nullopt;
   }
   co_return *result;
@@ -904,9 +911,17 @@ CoTask<bool> flushAndSync(fuse_req_t req,
     if (issync || d.userConfig.getConfig(userInfo).flush_on_stat()) {
       auto lock = co_await pi->wbMtx.co_scoped_lock();
       auto wb = pi->writeBuf;
-      if (wb && wb->len && !co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len, observation)) {
-        XLOGF(DBG, "flush buf failed");
-        co_return false;
+      if (wb && wb->len) {
+        // A failed stat or lookup keeps the buffer: it is not the writer's, which can still write the data out.
+        auto flushed = co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, *wb, wb->off + wb->len, !issync));
+        if (flushed.hasError()) {
+          XLOGF(DBG, "flush buf failed");
+          if (auto *fh = (FileHandle *)fi->fh; fh && (syncType == SyncType::Fsync || syncType == SyncType::DataSync)) {
+            (void)pi->writeErrors.take(fh->writeErrors);  // Reported by the reply below, after which fh may be gone.
+          }
+          handle_error(req, flushed, false, observation);
+          co_return false;
+        }
       }
     }
 
@@ -2487,7 +2502,7 @@ CoTask<void> AsyncFuse::handleRead(fuse_req_t req,
     auto wb = pi->writeBuf;
     if (wb && wb->len) {
       XLOGF(DBG, "flushing for read");
-      if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len)) {
+      if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len, true)) {
         co_return;
       }
     }
@@ -2731,7 +2746,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
     } else {
       if (wb->len) {
         XLOGF(DBG, "to flush for o_direct fd  prev off {} len {}", off, wb->off, wb->len);
-        if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len)) {
+        if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len, false)) {
           co_return;
         }
       }
@@ -2771,7 +2786,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
   {
     if (wb->len && wb->off + (ssize_t)wb->len != off) {
       XLOGF(DBG, "to flush due to inconsecutive off {} prev off {} len {}", off, wb->off, wb->len);
-      if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len)) {
+      if (!co_await flushWriteBuffer(req, pi, *wb, wb->off + wb->len, false)) {
         co_return;
       }
     }
@@ -2845,6 +2860,16 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
   fuse_reply_write(req, size);
 }
 
+// For an fsync or close that wrote out its own data: whether a flush run by another request dropped data before.
+static Result<Void> reportWriteErrors(const std::optional<struct fuse_file_info> &fi, bool isFsync) {
+  auto *fh = fi ? (FileHandle *)fi->fh : nullptr;
+  if (!fh || !fh->rcinode) {
+    return Void{};
+  }
+  auto &errors = fh->rcinode->writeErrors;
+  return isFsync ? errors.take(fh->writeErrors) : errors.peek(fh->writeErrors);
+}
+
 CoTask<void> AsyncFuse::handleFsync(fuse_req_t req,
                                     fuse_ino_t fino,
                                     int datasync,
@@ -2882,7 +2907,12 @@ CoTask<void> AsyncFuse::handleFsync(fuse_req_t req,
                             datasync && !d.config->fdatasync_update_length(),
                             datasync ? SyncType::DataSync : SyncType::Fsync,
                             fi.has_value() ? &fi.value() : nullptr)) {
-    fuse_reply_err(req, 0);
+    auto res = reportWriteErrors(fi, true /* isFsync */);
+    if (res.hasError()) {
+      handle_error(req, res);
+    } else {
+      fuse_reply_err(req, 0);
+    }
   }
 }
 
@@ -2908,7 +2938,12 @@ CoTask<void> AsyncFuse::handleFlush(fuse_req_t req, fuse_ino_t fino, std::option
   }
 
   if (co_await flushAndSync(req, fino, false, SyncType::Flush, fi ? &*fi : nullptr)) {
-    fuse_reply_err(req, 0);
+    auto res = reportWriteErrors(fi, false /* isFsync */);
+    if (res.hasError()) {
+      handle_error(req, res);
+    } else {
+      fuse_reply_err(req, 0);
+    }
   }
 }
 
@@ -3250,7 +3285,8 @@ CoTask<void> AsyncFuse::handleCreate(fuse_req_t req,
                                         nullptr,
                                         std::move(readSession),
                                         (bool)fi->direct_io,
-                                        ptr->userOpens.open(userInfo.uid, fi->flags)});
+                                        ptr->userOpens.open(userInfo.uid, fi->flags),
+                                        ptr->writeErrors.open()});
     XLOGF(DBG, "{}created in o direct mode", fi->flags & O_DIRECT ? "" : "not ");
     if (fuse_reply_create(req, &e, &fi.value()) < 0) {
       auto *fh = (FileHandle *)fi->fh;
@@ -3704,7 +3740,13 @@ CoTask<void> AsyncFuse::handleIoctl(fuse_req_t req,
       auto res = co_await flushAndSync(req, linux_ino(ino), false, SyncType::ForceFsync, nullptr);
       notify_inval_inode(ino);
       if (res) {
-        fuse_reply_ioctl(req, 0, nullptr, 0);
+        // A directory has a DirHandle.
+        auto reported = flags & FUSE_IOCTL_DIR ? Result<Void>(Void{}) : reportWriteErrors(fi, true /* isFsync */);
+        if (reported.hasError()) {
+          handle_error(req, reported);
+        } else {
+          fuse_reply_ioctl(req, 0, nullptr, 0);
+        }
       }
       break;
     }

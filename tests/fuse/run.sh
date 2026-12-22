@@ -264,6 +264,7 @@ if (($# < 2)); then
     echo "  usrbio_fd_reg     usrbio registration by file descriptor, and its fallback"
     echo "  usrbio_access     usrbio IOs limited to the files their user holds open"
     echo "  read_hole_zerofill reads of holes on two extra mounts with read_hole_zerofill"
+    echo "  flush_failure     failed write buffer flushes reach the writer's fsync and close"
     echo ""
     echo "The cluster (fdb, mgmtd, meta, storage, mounts) is always brought up."
     exit 1
@@ -296,7 +297,7 @@ if [ -z "${FUSE_TEST_SECTIONS}" ] && [ "$#" -ge 4 ]; then
     FUSE_TEST_SECTIONS="${4}"
 fi
 SECTIONS_SELECTED="${FUSE_TEST_SECTIONS//,/ }"
-KNOWN_SECTIONS="meta chown_transfer runtime_readonly fuse_ci renameat2 special_files read_after_write random_overwrite random_rw read_before_close fuse_io usrbio_rs high_level_io fio thread_cpu_bench pjdfstest iflags incr_readdir blob_dir meta_bench progressive_layout lazy_eof cross_mount iovshare usrbio_fd_reg usrbio_access timestamps read_hole_zerofill meta_cache"
+KNOWN_SECTIONS="meta chown_transfer runtime_readonly fuse_ci renameat2 special_files read_after_write random_overwrite random_rw read_before_close fuse_io usrbio_rs high_level_io fio thread_cpu_bench pjdfstest iflags incr_readdir blob_dir meta_bench progressive_layout lazy_eof cross_mount iovshare usrbio_fd_reg usrbio_access timestamps read_hole_zerofill flush_failure meta_cache"
 
 section_enabled() {
     [ -z "${SECTIONS_SELECTED// /}" ] && return 0
@@ -332,7 +333,7 @@ function cleanup {
     fusermount3 -u "${MOUNT2}" || true
     fusermount3 -u "${MOUNT3}" || true
     fusermount3 -u "${MOUNT4}" || true
-    for _m in ${ZEROFILL_MOUNTS:-}; do
+    for _m in ${ZEROFILL_MOUNTS:-} ${FLUSH_FAILURE_MOUNT:-}; do
         fusermount3 -u "${_m}" || true
     done
     sleep 1
@@ -449,6 +450,7 @@ rm -rf -- \
     "${MOUNT4}" \
     "${TEST_DIR}/zerofill-mnt1" \
     "${TEST_DIR}/zerofill-mnt2" \
+    "${TEST_DIR}/flush-failure-mnt" \
     "${TEST_DIR}"/iovshare-*.log
 
 # create subdirectory
@@ -1398,6 +1400,27 @@ if section_enabled read_hole_zerofill; then
     fusermount3 -u "${ZEROFILL_MOUNT2}"
     ZEROFILL_MOUNTS=""
 fi  # read_hole_zerofill
+
+
+if section_enabled flush_failure; then
+    date && echo "### test flush failure"
+    FLUSH_FAILURE_DIR=test/flush_failure
+    mkdir -p "${MOUNT1}/${FLUSH_FAILURE_DIR}"
+    # The other mounts retry a refused write for 30 minutes.
+    mkdir -p "${TEST_DIR}/flush-failure-mnt"
+    FLUSH_FAILURE_MOUNT=$(realpath "${TEST_DIR}/flush-failure-mnt")
+    LOG_FILE=${LOG}/fuse.flush-failure.log ENABLE_WRITE_BUFFER=1 SHORT_STORAGE_RETRY=1 \
+        DYNAMIC_STRIPE=false READCACHE=false \
+        timeout -k 10 ${FUSE_TEST_TIMEOUT} ${BINARY}/hf3fs_fuse_main \
+        --launcher_cfg ${CONFIG}/hf3fs_fuse_main_launcher.toml \
+        --launcher_config.mountpoint=${FLUSH_FAILURE_MOUNT} ${FUSE_DAEMON_CONFIG} \
+        >${LOG}/fuse.flush-failure.stdout 2>${LOG}/fuse.flush-failure.stderr &
+    wait_path ${FLUSH_FAILURE_MOUNT}/test 180 || exit 1
+    python3 "${SCRIPT_DIR}/test_flush_failure.py" "${FLUSH_FAILURE_MOUNT}/${FLUSH_FAILURE_DIR}" \
+        --admin-cli "${ADMIN_CLI}"
+    fusermount3 -u "${FLUSH_FAILURE_MOUNT}"
+    FLUSH_FAILURE_MOUNT=""
+fi  # flush_failure
 
 
 # The directory must remain alive throughout the enabled half of the suite.

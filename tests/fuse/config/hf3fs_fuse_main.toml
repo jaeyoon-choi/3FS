@@ -65,9 +65,9 @@ direct_write_ec = true
 shuffle_ec_chains = true
 
 [storage.retry]
-init_wait_time = '10s'
-max_wait_time = '30s'
-max_retry_time = '30min'
+init_wait_time = '{{ "100ms" if env.SHORT_STORAGE_RETRY else "10s" }}'
+max_wait_time = '{{ "200ms" if env.SHORT_STORAGE_RETRY else "30s" }}'
+max_retry_time = '{{ "1s" if env.SHORT_STORAGE_RETRY else "30min" }}'
 max_failures_before_failover = 1
 
 [storage.buffer_allocator]
