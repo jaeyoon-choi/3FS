@@ -114,6 +114,8 @@ struct InodeWriteBuf {
   // Writes whose head went out with a full buffer and whose tail is still here. They stay in flight for direct
   // reads until the buffer is written out or dropped.
   uint64_t pendingFinish{0};
+  // A close has reported that these data could not be written. The last writer's release drops them.
+  bool closeFailed{false};
 };
 
 // A flush of the write buffer. Its data are acknowledged up to ackedEnd: the end of the buffer, except in a write's

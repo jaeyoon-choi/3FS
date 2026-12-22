@@ -29,6 +29,12 @@ class UserOpens {
     return it != opens->end() && (read ? it->readers : it->writers) > 0;
   }
 
+  // Whether any user holds an open that writes the file.
+  bool anyWriter() const {
+    auto opens = opens_.rlock();
+    return std::any_of(opens->begin(), opens->end(), [](const Open &open) { return open.writers > 0; });
+  }
+
  private:
   struct Open {
     meta::Uid uid;

@@ -541,6 +541,14 @@ CoTask<std::optional<uint64_t>> flushWriteBuffer(fuse_req_t req,
   co_return *result;
 }
 
+// Drop the buffer, as a failed flush does without keepOnFailure; the caller holds the IO gate and wbMtx.
+CoTask<void> dropWriteBuffer(const flat::UserInfo &user, const std::shared_ptr<RcInode> &pi, InodeWriteBuf &wb) {
+  BufferFlush drop{.ackedEnd = wb.off + wb.len, .dropOnFailure = true, .pendingFinish = wb.pendingFinish};
+  co_await pi->finishWrite(user, WriteTicket(), wb.off, 0, &drop, false);
+  wb.len = 0;
+  wb.pendingFinish = 0;
+}
+
 CoTask<ssize_t> flushBuf(fuse_req_t req,
                          const std::shared_ptr<RcInode> &pi,
                          const off_t off,
@@ -912,13 +920,11 @@ CoTask<bool> flushAndSync(fuse_req_t req,
       auto lock = co_await pi->wbMtx.co_scoped_lock();
       auto wb = pi->writeBuf;
       if (wb && wb->len) {
-        // A failed stat or lookup keeps the buffer: it is not the writer's, which can still write the data out.
-        auto flushed = co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, *wb, wb->off + wb->len, !issync));
+        // A failed flush keeps the buffer for a retry. Even a close does: it can be of a forked child's descriptor.
+        auto flushed = co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, *wb, wb->off + wb->len, true));
         if (flushed.hasError()) {
           XLOGF(DBG, "flush buf failed");
-          if (auto *fh = (FileHandle *)fi->fh; fh && (syncType == SyncType::Fsync || syncType == SyncType::DataSync)) {
-            (void)pi->writeErrors.take(fh->writeErrors);  // Reported by the reply below, after which fh may be gone.
-          }
+          wb->closeFailed |= syncType == SyncType::Flush;
           handle_error(req, flushed, false, observation);
           co_return false;
         }
@@ -2804,6 +2810,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
       auto cplen = std::min(size - done, wb->buf.size() - wb->len);
       memcpy(wb->buf.data() + wb->len, buf + done, cplen);
       wb->len += cplen;
+      wb->closeFailed = false;
       done += cplen;
       if (wb->len == wb->buf.size()) {
         XLOGF(DBG, "flush full buf {}", wb->len);
@@ -3068,6 +3075,7 @@ CoTask<void> AsyncFuse::handleRelease(fuse_req_t req, fuse_ino_t fino, std::opti
   auto writable = (fi->flags & O_ACCMODE) == O_WRONLY || (fi->flags & O_ACCMODE) == O_RDWR;
   // Without length hints, the close takes the length from storage (see SyncOutcome).
   auto exclusive = writable && !d.config->fsync_length_hint();
+  ((FileHandle *)fi->fh)->userOpen.reset();  // no longer counts as a writer below
   while (true) {
     InodeIoGate::WriteLock sharedLock;
     InodeIoGate::TruncateLock exclusiveLock;
@@ -3079,6 +3087,10 @@ CoTask<void> AsyncFuse::handleRelease(fuse_req_t req, fuse_ino_t fino, std::opti
     {
       auto lock = co_await ptr->wbMtx.co_scoped_lock();
       auto wb = ptr->writeBuf;
+      if (wb && wb->len && wb->closeFailed && !ptr->userOpens.anyWriter()) {
+        XLOGF(ERR, "drop {} buffered bytes of {}: the last writer's close failed", wb->len, ino);
+        co_await dropWriteBuffer(userInfo, ptr, *wb);
+      }
       if (wb && !wb->len) {
         ptr->writeBuf.reset();
       }

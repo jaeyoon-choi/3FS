@@ -8,8 +8,8 @@
 namespace hf3fs::fuse {
 
 // Failed flushes of an inode's write buffer that dropped acknowledged data. The error reply goes to the request that
-// ran the flush, which can be the close of a forked child or a write through another handle. So fsync and close of
-// every handle open at that time report the failure too, like the kernel does for its page cache (errseq_t).
+// ran the flush, which can be a write through another handle or a truncate. So fsync of every handle open at that time
+// reports the failure too, like the kernel does for its page cache (errseq_t). Here close reports it as well.
 class WriteErrors {
  public:
   // The failures one open handle has reported.

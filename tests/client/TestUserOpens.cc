@@ -49,5 +49,18 @@ TEST(TestUserOpens, AllowsUntilTheLastOpenIsReleased) {
   other.reset();
   EXPECT_FALSE(opens.allows(Uid(2), true));
 }
+
+TEST(TestUserOpens, AnyWriterUntilTheLastOneIsReleased) {
+  UserOpens opens;
+  auto reader = opens.open(Uid(1), O_RDONLY);
+  EXPECT_FALSE(opens.anyWriter());
+
+  auto first = opens.open(Uid(1), O_RDWR);
+  auto second = opens.open(Uid(2), O_WRONLY);
+  first.reset();
+  EXPECT_TRUE(opens.anyWriter());
+  second.reset();
+  EXPECT_FALSE(opens.anyWriter());
+}
 }  // namespace
 }  // namespace hf3fs::test
