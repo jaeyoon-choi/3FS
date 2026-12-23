@@ -81,7 +81,11 @@ void AioReadJob::updateReadLength() {
 
   if (batch_.checkFragmentChecksums() && hasFragmentChecksums()) {
     state_.headLength = readIO_.offset % kFragmentSize;
-    state_.tailLength = (kFragmentSize - (readIO_.offset + state_.dataLength) % kFragmentSize) % kFragmentSize;
+    // The checksum of the last fragment covers only the bytes up to the end of the chunk.
+    const uint64_t dataEnd = uint64_t{readIO_.offset} + state_.dataLength;
+    const uint64_t fragmentEnd = ALIGN_UPPER(dataEnd, kFragmentSize);
+    const uint64_t chunkEnd = ALIGN_UPPER(uint64_t{state_.chunkLen}, kAIOAlignSize);
+    state_.tailLength = std::max(dataEnd, std::min(fragmentEnd, chunkEnd)) - dataEnd;
   } else {
     state_.headLength = readIO_.offset % kAIOAlignSize;
     state_.tailLength = (kAIOAlignSize - (readIO_.offset + state_.dataLength) % kAIOAlignSize) % kAIOAlignSize;
@@ -157,9 +161,7 @@ net::RDMABuf AioReadJob::rdmaBuffer(uint32_t length) const {
 }
 
 void AioReadJob::expandForCachePopulate() {
-  const uint32_t align =
-      (batch_.checkFragmentChecksums() && hasFragmentChecksums()) ? uint32_t{kFragmentSize} : uint32_t{kAIOAlignSize};
-  const uint32_t alignedChunkLen = (state_.chunkLen + align - 1) / align * align;
+  const uint32_t alignedChunkLen = ALIGN_UPPER(state_.chunkLen, uint32_t{kAIOAlignSize});
   state_.headLength = readIO_.offset;
   state_.tailLength = alignedChunkLen - state_.headLength - state_.dataLength;
   state_.cachePopulate = true;
@@ -236,7 +238,7 @@ void AioReadJob::checkFragmentChecksums(Result<uint32_t> &lengthInfo, bool verif
   // 1. calculate length of head/data/tail.
   const auto headLength = state_.headLength;
   const auto dataLength = state_.dataLength;
-  const auto fragmentCount = alignedLength() / kFragmentSize;
+  const auto fragmentCount = ALIGN_UPPER(uint64_t{alignedLength()}, kFragmentSize) / kFragmentSize;
   if (fragmentCount == 0 || dataLength == 0) {
     result_.checksum = ChecksumInfo{.type = ChecksumType::CRC32C, .value = ~0u};
     return;

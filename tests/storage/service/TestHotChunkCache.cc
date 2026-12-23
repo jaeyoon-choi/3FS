@@ -300,7 +300,7 @@ TEST_F(TestHotChunkCache, MixedBatchReadWithCachedUnalignedTail) {
   clientConfig_.set_max_inline_read_bytes(0);
   client::ReadOptions options;
   options.set_enableChecksum(true);
-  for (auto [pull, extraInlineReads] : {std::pair{false, 0}, std::pair{true, 0}, std::pair{true, 8}}) {
+  for (auto [pull, extraInlineReads] : {std::pair{false, 0}, std::pair{true, 0}, std::pair{true, 16}}) {
     SCOPED_TRACE(pull);
     SCOPED_TRACE(extraInlineReads);
     clientConfig_.set_enable_batch_read_rdma_pull(pull);

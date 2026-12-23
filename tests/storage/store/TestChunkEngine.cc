@@ -1,3 +1,4 @@
+#include <folly/Random.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <set>
 
@@ -200,6 +201,121 @@ TEST(TestChunkEngine, ReadWrite) {
     ASSERT_TRUE(storageTarget->getAllMetadata(metadataVec));
     ASSERT_EQ(metadataVec.size(), 2);
     ASSERT_GT(metadataVec.front().chunkId, metadataVec.back().chunkId);
+  }
+}
+
+// The last fragment of a chunk may be short. Reads must verify it without reading past the chunk.
+TEST(TestChunkEngine, ReadShortLastFragment) {
+  folly::test::TemporaryDirectory tmpPath;
+  CPUExecutorGroup executor(8, "");
+  constexpr TargetId targetId{1};
+  ServiceRequestContext requestCtx;
+
+  StorageTargets::Config storageTargetConfig;
+  storageTargetConfig.storage_target().set_use_64kib_extents(true);
+  storageTargetConfig.set_target_num_per_path(1);
+  storageTargetConfig.set_target_paths({tmpPath.path()});
+  storageTargetConfig.set_allow_disk_without_uuid(true);
+  StorageTargets::CreateConfig createConfig;
+  createConfig.set_allow_disk_without_uuid(true);
+  createConfig.set_target_ids({targetId});
+  AtomicallyTargetMap targetMap;
+  StorageTargets targets(storageTargetConfig, targetMap);
+  ASSERT_OK(targets.create(createConfig));
+  auto targetResult = targetMap.snapshot()->getTarget(targetId);
+  ASSERT_OK(targetResult);
+  auto storageTarget = (*targetResult)->storageTarget;
+
+  UpdateWorker::Config updateWorkerConfig;
+  UpdateWorker updateWorker(updateWorkerConfig);
+  ASSERT_OK(updateWorker.start(1));
+  BufferPool::Config bufferPoolConfig;
+  bufferPoolConfig.set_rdmabuf_count(4);
+  bufferPoolConfig.set_big_rdmabuf_count(1);
+  bufferPoolConfig.set_update_reserve_ratio(0);
+  BufferPool pool(bufferPoolConfig);
+  ASSERT_OK(pool.init(executor));
+  AioReadWorker::Config aioReadWorkerConfig;
+  aioReadWorkerConfig.set_num_threads(1);
+  AioReadWorker aioReadWorker(aioReadWorkerConfig);
+  ASSERT_OK(aioReadWorker.start());
+
+  uint64_t low = 0;
+  for (uint32_t chunkLen : {6554u, 20000u, 65536u, 65537u, 104858u, 131072u, 419431u}) {
+    SCOPED_TRACE(chunkLen);
+    const auto chunkId = ChunkId(0, ++low);
+    std::string dataBytes(chunkLen, 0);
+    for (auto &c : dataBytes) c = static_cast<char>(folly::Random::rand32());
+    CommitContext commitCtx;
+    {
+      UpdateIO writeIO;
+      writeIO.key.chunkId = chunkId;
+      writeIO.chunkSize = 512_KB;
+      writeIO.length = chunkLen;
+      writeIO.offset = 0;
+      writeIO.updateVer = ChunkVer{1};
+      writeIO.updateType = UpdateType::WRITE;
+      auto data = reinterpret_cast<const uint8_t *>(dataBytes.data());
+      writeIO.checksum = ChecksumInfo::create(ChecksumType::CRC32C, data, chunkLen);
+      UpdateJob updateJob(requestCtx, writeIO, commitCtx, {}, storageTarget);
+      updateJob.state().data = data;
+      folly::coro::blockingWait(updateWorker.enqueue(&updateJob));
+      folly::coro::blockingWait(updateJob.complete());
+      ASSERT_OK(updateJob.result().lengthInfo);
+      commitCtx.commitIO.commitVer = ChunkVer{1};
+      commitCtx.commitIO.key.chunkId = chunkId;
+      UpdateJob commitJob(requestCtx, commitCtx, {}, storageTarget);
+      folly::coro::blockingWait(updateWorker.enqueue(&commitJob));
+      folly::coro::blockingWait(commitJob.complete());
+      ASSERT_OK(commitJob.result().lengthInfo);
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges{{0, chunkLen},
+                                                      {0, 512_KB},
+                                                      {0, 1},
+                                                      {chunkLen - 1, 1},
+                                                      {chunkLen / 2, chunkLen},
+                                                      {chunkLen / 3, chunkLen / 3},
+                                                      {chunkLen, 100},
+                                                      {chunkLen + 64_KB + 8192, 100}};
+    enum class Mode { VerifyRange, VerifyAll, CachePopulate };
+    for (size_t i = 0; i < 3 * ranges.size(); i++) {
+      const auto mode = Mode(i % 3);
+      const auto [offset, length] = ranges[i / 3];
+      SCOPED_TRACE(fmt::format("offset {} length {} mode {}", offset, length, i % 3));
+      ReadIO read;
+      read.key.chunkId = chunkId;
+      read.offset = offset;
+      read.length = length;
+      IOResult result;
+      BatchReadJob batch(read, storageTarget.get(), result, ChecksumType::CRC32C);
+      batch.setVerifyAllFragments(mode == Mode::VerifyAll);
+      auto job = &batch.front();
+      auto allocation = folly::coro::blockingWait(pool.allocate(1, 1, BufferPool::AllocationType::Normal));
+      ASSERT_OK(allocation);
+      storageTarget->aioPrepareBatchRead(std::span(&job, 1));
+      ASSERT_OK(job->state().preparedResult);
+      if (offset >= chunkLen) {
+        EXPECT_EQ(job->state().dataLength, 0);
+        EXPECT_LE(job->alignedLength(), kFragmentSize);
+        continue;
+      }
+      if (mode == Mode::CachePopulate) job->expandForCachePopulate();
+      const uint64_t readEnd = uint64_t{job->alignedOffset()} + job->alignedLength();
+      EXPECT_EQ(job->alignedOffset() % kFragmentSize, 0);
+      EXPECT_EQ(readEnd % kAIOAlignSize, 0);
+      EXPECT_GE(readEnd, std::min(offset + length, chunkLen));
+      EXPECT_LE(readEnd, ALIGN_UPPER(uint64_t{chunkLen}, kAIOAlignSize));
+      auto buffer = allocation->allocate(job->alignedLength());
+      ASSERT_OK(buffer);
+      job->state().localbuf = std::move(*buffer);
+      folly::coro::blockingWait(aioReadWorker.enqueue(AioReadJobIterator(&batch)));
+      folly::coro::blockingWait(batch.complete());
+      const auto expected = std::string_view(dataBytes).substr(offset, length);
+      ASSERT_RESULT_EQ(expected.size(), result.lengthInfo);
+      EXPECT_EQ(job->buffer(), expected);
+      EXPECT_EQ(result.checksum, ChecksumInfo::create(ChecksumType::CRC32C, expected));
+    }
   }
 }
 

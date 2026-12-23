@@ -343,8 +343,8 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
         recordGuard.reportWithCode(readState.preparedResult.error().code());
         co_return list_make_error(req.payload, makeError(readState.preparedResult.error()));
       }
-      // Use the reserved buffer class even for short chunks. Fragment verification can
-      // round the physical read past an exact-size chunk's last logical page.
+      // Use the reserved buffer class even for short chunks. The physical read is rounded
+      // up to whole pages and can be longer than an unaligned chunkSize.
       auto allocateResult = allocation.allocate(std::max(payload->chunkSize, jobPtr->alignedLength()));
       if (UNLIKELY(!allocateResult)) {
         recordGuard.reportWithCode(allocateResult.error().code());
