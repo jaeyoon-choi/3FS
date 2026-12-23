@@ -317,7 +317,11 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   // which would make readCR fail with "kReadData requires a valid dataBuffer". A zero-length blob
   // has no DataChunk and is read without a buffer at all.
   auto probeLen = std::min<uint64_t>(config.read_cr_buffer_size, req.buffer.size());
-  if (!metaOnly && probeLen > 0 && !updateAllReplicas) {
+  // A buffer below the EC threshold is most likely for a CR blob, so read the whole DataChunk right away.
+  if (req.buffer.size() < config.direct_write_ec_threshold) {
+    probeLen = req.buffer.size();
+  }
+  if (!metaOnly && probeLen > 0) {
     crReadMask |= kReadData;
     initialDataBuf = req.buffer.subrange(0, static_cast<size_t>(probeLen));
   }
@@ -325,7 +329,7 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   // Read CR.
   Result<detail::KvCRReadResult> crResult = makeError(StorageClientCode::kNotInitialized);
   if (updateAllReplicas) {
-    crResult = co_await readCRMetaAllReplicas(context, crChainId, blobId, req.key, metaReadFlags);
+    crResult = co_await readCRMetaAllReplicas(context, crChainId, blobId, req.key, metaReadFlags, initialDataBuf);
   } else {
     crResult = co_await readCR(context, crChainId, blobId, req.key, crReadMask, initialDataBuf, metaReadFlags);
   }
@@ -388,21 +392,35 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
 
 // ============================================================================
 // readCRMetaAllReplicas — meta-only read sent to both head and tail targets
-// Updates access timestamps on all replicas. Data is NOT read here — the caller
-// must use readAndValidateCRData afterwards for CR blobs.
+// Updates access timestamps on all replicas. If dataBuffer is valid, the DataChunk is read
+// together with one of them. Its result is kept only if it matches the MetaChunk. Otherwise the caller reads it
+// again in readAndValidateCRData, which tells a concurrent write from corruption.
 // ============================================================================
 
 CoTryTask<detail::KvCRReadResult> KvCacheClient::readCRMetaAllReplicas(KvExecutionContextWrapper &context,
                                                                        flat::ChainId chainId,
                                                                        const ChunkId &blobId,
                                                                        const KvBlobKey &blobKey,
-                                                                       ReadFlags metaReadFlags) {
+                                                                       ReadFlags metaReadFlags,
+                                                                       net::RDMABuf dataBuffer) {
   std::vector<ReadIO> headReads;
   headReads.push_back(
       context.createGet(chainId, blobId, KvMetaChunk, context.maxMetaChunkSize, nullptr, nullptr, metaReadFlags));
   std::vector<ReadIO> tailReads;
   tailReads.push_back(
       context.createGet(chainId, blobId, KvMetaChunk, context.maxMetaChunkSize, nullptr, nullptr, metaReadFlags));
+  std::optional<IOBuffer> dataIOBuffer;
+  // Spread the data reads over both replicas, like the load-balanced read they replace.
+  auto &dataReads = context.randomSeed % 2 ? headReads : tailReads;
+  if (dataBuffer.valid()) {
+    dataIOBuffer.emplace(dataBuffer);
+    dataReads.push_back(context.createGet(chainId,
+                                          blobId,
+                                          KvDataChunk,
+                                          static_cast<uint32_t>(dataBuffer.size()),
+                                          dataBuffer.ptr(),
+                                          &*dataIOBuffer));
+  }
 
   co_await folly::coro::collectAll(context.multiRead({headReads.begin(), headReads.end()},
                                                      false,
@@ -435,6 +453,14 @@ CoTryTask<detail::KvCRReadResult> KvCacheClient::readCRMetaAllReplicas(KvExecuti
     result.meta = std::nullopt;
   } else {
     CO_RETURN_ON_ERROR(result.meta.emplace().deserialize(chainId, blobId, std::move(primary->result)));
+    if (dataReads.size() > 1 && dataReads[1].result.lengthInfo) {
+      auto &data = dataReads[1].result;
+      if (data.etag == result.meta->etag && *data.lengthInfo >= result.meta->length &&
+          (!context.config.enable_checksum_on_read || data.checksum.value == result.meta->checksum)) {
+        result.readMask |= kReadData;
+        result.dataResult = std::move(data);
+      }
+    }
   }
 
   co_return result;

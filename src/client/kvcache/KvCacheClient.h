@@ -1175,6 +1175,8 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
 
   /// Maximum buffer size for the speculative CR DataChunk read in readImpl.
   /// 0 (default) = do NOT speculatively read the DataChunk; readAndValidateCRData then re-reads it.
+  /// Not used for a buffer smaller than direct_write_ec_threshold. Such a buffer is most likely for a CR blob, so the
+  /// whole DataChunk is read.
   /// When set to a positive value, the initial readCR reads at most this many bytes for the
   /// DataChunk (clamped to the caller's buffer size). If the MetaChunk indicates the actual CR data
   /// is larger, readImpl re-reads the DataChunk with the full size. This avoids wasting bandwidth
@@ -1622,12 +1624,14 @@ class KvCacheClient {
                                              std::vector<Result<std::optional<KvBlobReadRsp>>> &results);
 
   /// Meta-only read sent to both head and tail targets to update access timestamps on all replicas.
-  /// Does NOT read DataChunk — caller must use readAndValidateCRData afterwards for CR blobs.
+  /// With a valid dataBuffer, also read the DataChunk from one of them. The result has dataResult only if that data
+  /// matches the MetaChunk. For CR blobs, the caller must use readAndValidateCRData afterwards.
   CoTryTask<detail::KvCRReadResult> readCRMetaAllReplicas(KvExecutionContextWrapper &context,
                                                           flat::ChainId chainId,
                                                           const ChunkId &blobId,
                                                           const KvBlobKey &blobKey,
-                                                          ReadFlags metaReadFlags);
+                                                          ReadFlags metaReadFlags,
+                                                          net::RDMABuf dataBuffer = {});
 
   /// Handle CR data: re-read if truncated, verify etag/checksum, copy to user buffer.
   /// Returns actual data length on success.

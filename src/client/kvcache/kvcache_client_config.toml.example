@@ -61,6 +61,8 @@ ec_read_prefer_data_fragments = 1.0
 # A positive size such as "4KB" also fetches that many DataChunk bytes in the first round,
 # saving a round trip for small CR blobs. If MetaChunk indicates a larger blob, readCR
 # fetches DataChunk again at full size.
+# If the read buffer is smaller than direct_write_ec_threshold, this setting is not used and the first
+# round always fetches the whole DataChunk.
 # read_cr_buffer_size = "0KB"
 
 # Optional UID for tables without a UID override. Defaults to 0.

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "client/kvcache/KvCacheClient.h"
+#include "client/kvcache/Metrics.h"
 #include "client/storage/StorageClient.h"
 #include "common/utils/Coroutine.h"
 #include "common/utils/FaultInjection.h"
@@ -3135,6 +3136,54 @@ TEST_F(KvCacheClientTest, OverwriteCRWithECFaultInjection) {
   ASSERT_EQ(memcmp(readBufData.data(), largeData.data(), largeData.size()), 0);
 
   owClient->stop();
+}
+
+// A buffer below the EC threshold makes the read fetch the DataChunk together with the MetaChunk.
+TEST_F(KvCacheClientTest, ReadSmallBufferWithMeta) {
+  // Number of read calls to CR chains since the last call.
+  auto numReadCalls = [] {
+    std::vector<monitor::Sample> samples;
+    io_num_ops.collectAndClean(samples, false);
+    double sum = 0;
+    for (const auto &sample : samples) sum += sample.dist().cnt;
+    return sum;
+  };
+  for (size_t size : {size_t{1}, size_t{4096}, size_t{5000}, size_t{60000}}) {
+    SCOPED_TRACE(size);
+    auto name = fmt::format("small-buffer-{}", size);
+    KvBlobKey key(name, name, 0);
+    std::vector<uint8_t> data;
+    generateRandomData(data, size);
+    KvBlobUpdate update(key, net::RDMABuf::createFromUserBuffer(data.data(), data.size()), size);
+    ASSERT_OK(folly::coro::blockingWait(kvClient_->write(kTestTable, {&update, 1}))[0]);
+    for (size_t bufSize : {size, size + 1, size_t{65535}, size_t{65536}, size_t{200000}}) {
+      std::vector<uint8_t> out(bufSize);
+      KvBlobReadReq read(key, net::RDMABuf::createFromUserBuffer(out.data(), out.size()));
+      numReadCalls();
+      auto rsp = std::move(folly::coro::blockingWait(kvClient_->read(kTestTable, {&read, 1}, false))[0]);
+      ASSERT_OK(rsp);
+      ASSERT_TRUE(rsp->has_value());
+      ASSERT_EQ((*rsp)->dataLength, size);
+      ASSERT_EQ(memcmp(out.data(), data.data(), size), 0);
+      // The MetaChunk is read from two replicas. Only a large buffer needs one more read for the data.
+      ASSERT_EQ(numReadCalls(), bufSize < 64_KB ? 2 : 3);
+    }
+    if (size > 1) {
+      std::vector<uint8_t> out(size - 1);
+      KvBlobReadReq read(key, net::RDMABuf::createFromUserBuffer(out.data(), out.size()));
+      auto rsp = folly::coro::blockingWait(kvClient_->read(kTestTable, {&read, 1}, false));
+      ASSERT_ERROR(rsp[0], StorageClientCode::kInvalidArg);
+    }
+  }
+  // An EC blob needs a larger buffer. The extra DataChunk read must not change that error.
+  std::vector<uint8_t> data(ecBufSize(300 * 1024, ecData_, ecParity_), 7);
+  KvBlobKey key("small-buffer-ec", "small-buffer-ec", 0);
+  KvBlobUpdate update(key, net::RDMABuf::createFromUserBuffer(data.data(), data.size()), 300 * 1024);
+  ASSERT_OK(folly::coro::blockingWait(kvClient_->write(kTestTable, {&update, 1}))[0]);
+  std::vector<uint8_t> out(1000);
+  KvBlobReadReq read(key, net::RDMABuf::createFromUserBuffer(out.data(), out.size()));
+  auto rsp = folly::coro::blockingWait(kvClient_->read(kTestTable, {&read, 1}, false));
+  ASSERT_ERROR(rsp[0], StorageClientCode::kInvalidArg);
 }
 
 TEST_F(KvCacheClientTest, RemoveForceCRFaultInjection) {
