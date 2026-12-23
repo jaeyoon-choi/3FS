@@ -688,8 +688,16 @@ impl Chunk {
         }
 
         // Verify caller-provided checksum matches actual data.
+        let is_new = self.meta.len == 0 && offset == 0;
+        let mut new_fragments = None;
         if !data.is_empty() {
-            let actual_crc = crc_fast::crc32_iscsi(data);
+            let actual_crc = if is_new {
+                let (crc, fragments) = ChunkMeta::checksums_for_new(data);
+                new_fragments = Some(fragments);
+                crc
+            } else {
+                crc_fast::crc32_iscsi(data)
+            };
             if actual_crc != checksum {
                 req.out_checksum_mismatch_source = ChecksumMismatchSource::IncomingWrite as u8;
                 req.out_checksum_mismatch_expected = checksum;
@@ -739,10 +747,45 @@ impl Chunk {
 
             if !data.is_empty() {
                 assert!(offset == self.meta.len);
-                self.meta.update_for_append(data)?;
+                match new_fragments {
+                    Some(fragments) => self.meta.set_new(data.len(), checksum, fragments),
+                    None => self.meta.update_for_append(data)?,
+                }
                 req.safe_write_direct_append = 1;
                 req.checksum_combine += 1;
             }
+        } else if is_new && is_aligned_ptr(data) {
+            // Only the length is unaligned, so only the last page needs a copy.
+            let page_len: usize = ALIGN_SIZE.into();
+            let (pages, rest) = data.split_at(data.len() - data.len() % page_len);
+            let write_len = if fill_remaining {
+                self.capacity() as usize
+            } else {
+                pages.len() + page_len
+            };
+            Self::BUFFER.with(|v| {
+                let mut vec = v.borrow_mut();
+                vec[..rest.len()].copy_from_slice(rest);
+                vec[rest.len()..page_len].fill(0);
+                let begin = std::time::Instant::now();
+                self.pwritev(
+                    &mut [
+                        IoSlice::new(pages),
+                        IoSlice::new(&vec[..page_len]),
+                        IoSlice::new(zero_padding(write_len - pages.len() - page_len)),
+                    ],
+                    0,
+                    use_normal_fd,
+                )?;
+                let latency = std::time::Instant::now().duration_since(begin).as_micros() as u64;
+                req.pwrite_times += self.io_count(0, write_len);
+                req.pwrite_latency += latency;
+                Result::Ok(())
+            })?;
+            let fragments = new_fragments.expect("data is not empty");
+            self.meta.set_new(data.len(), checksum, fragments);
+            req.safe_write_indirect_append = 1;
+            req.checksum_combine += 1;
         } else if self.meta.len < offset + data.len() as u32 {
             // copy to buffer and write.
             assert!(self.meta.len <= offset);
@@ -784,8 +827,12 @@ impl Chunk {
                 let latency = std::time::Instant::now().duration_since(begin).as_micros() as u64;
                 req.pwrite_times += self.io_count(start, write_len - start as usize);
                 req.pwrite_latency += latency;
-                self.meta
-                    .update_for_append(&vec[self.meta.len as usize..new_len])?;
+                match new_fragments {
+                    Some(fragments) => self.meta.set_new(data.len(), checksum, fragments),
+                    None => self
+                        .meta
+                        .update_for_append(&vec[self.meta.len as usize..new_len])?,
+                }
                 req.safe_write_indirect_append = 1;
                 req.checksum_combine += 1;
                 Result::Ok(())

@@ -171,6 +171,33 @@ impl ChunkMeta {
         }
     }
 
+    /// Checksums of the first data written to an empty chunk: the checksum of all data,
+    /// combined from the fragment checksums, and the fragment checksums.
+    pub(crate) fn checksums_for_new(data: &[u8]) -> (u32, FragmentChecksums) {
+        let mut checksum = 0;
+        let mut fragments = FragmentChecksums::default();
+        for fragment in data.chunks(FRAGMENT_SIZE) {
+            let crc = crc_fast::crc32_iscsi(fragment);
+            checksum = if fragments.is_empty() {
+                crc
+            } else if fragment.len() == FRAGMENT_SIZE {
+                crc32c_combine_full_fragment(checksum, crc)
+            } else {
+                // Hashing a short tail again is cheaper than combining an arbitrary length.
+                crc32c_append(checksum, fragment)
+            };
+            fragments.push(crc);
+        }
+        (checksum, fragments)
+    }
+
+    /// Set the length and the known checksums of an empty chunk.
+    pub(crate) fn set_new(&mut self, len: usize, checksum: u32, fragments: FragmentChecksums) {
+        self.len = len as u32;
+        self.checksum = checksum;
+        self.fragment_checksums = fragments;
+    }
+
     /// Incrementally update `len`, overall checksum, and fragment checksums when appending data.
     ///
     /// This should be called whenever bytes are appended to the end of the chunk data that
@@ -307,6 +334,19 @@ mod tests {
         let der = ChunkMeta::deserialize(&bytes[..]).unwrap();
         assert_eq!(ser, der);
         assert_eq!(der.fragment_checksums, vec![0x12345678, 0x9abcdef0]);
+    }
+
+    #[test]
+    fn test_checksums_for_new_match_rewrite() {
+        const F: usize = FRAGMENT_SIZE;
+        let data: Vec<u8> = (0..8 * F).map(|i| (i * 31 + i / 251) as u8).collect();
+        for len in [0, 1, 4096, 6554, F - 1, F, F + 1, 3 * F + 26215, 8 * F] {
+            let mut expected = ChunkMeta::default();
+            expected.update_checksums_for_rewrite(&data[..len]);
+            let (checksum, fragments) = ChunkMeta::checksums_for_new(&data[..len]);
+            assert_eq!(checksum, expected.checksum, "len {len}");
+            assert_eq!(fragments, expected.fragment_checksums, "len {len}");
+        }
     }
 
     #[test]

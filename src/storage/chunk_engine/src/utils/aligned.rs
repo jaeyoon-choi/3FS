@@ -45,8 +45,13 @@ pub fn create_aligned_vec(size: Size) -> AlignedBuffer {
 }
 
 #[allow(clippy::manual_is_multiple_of)]
+pub fn is_aligned_ptr(data: &[u8]) -> bool {
+    data.as_ptr() as u64 % ALIGN_SIZE.0 == 0
+}
+
+#[allow(clippy::manual_is_multiple_of)]
 pub fn is_aligned_buf(data: &[u8]) -> bool {
-    data.as_ptr() as u64 % ALIGN_SIZE.0 == 0 && data.len() as u64 % ALIGN_SIZE.0 == 0
+    is_aligned_ptr(data) && data.len() as u64 % ALIGN_SIZE.0 == 0
 }
 
 #[allow(clippy::manual_is_multiple_of)]

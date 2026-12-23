@@ -203,8 +203,10 @@ encoding and is read as stored.
 
 `Chunk::write_new()` writes the data, any leading gap, and the zero-filled tail
 to the slot capacity in one write operation (with retries for short writes or
-interruptions). Aligned data uses `pwritev` with the shared zero buffer. Unaligned
-data uses the existing aligned scratch buffer, fills the entire tail once, and
+interruptions). Aligned data uses `pwritev` with the shared zero buffer. If only the
+length is unaligned and there is no leading gap, only the last page is copied to the
+aligned scratch buffer, and `pwritev` writes the full pages, that page and the zeros.
+Other unaligned data uses the scratch buffer, fills the entire tail once, and
 writes the full slot with `pwrite`. Capacity padding is excluded from the logical
 length and checksums. In-place `safe_write()` does not fill the remaining capacity;
 aligned gap padding and appended data are written together.

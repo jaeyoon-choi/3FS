@@ -51,6 +51,8 @@ fn new_slots_write_data_gap_and_zero_tail_once() {
     let cases = [
         ("unaligned_address", 0, FRAGMENT_SIZE + PAGE, 1, false),
         ("reused_buffer_small", 0, 17, 1, false),
+        ("unaligned_address_again", 0, FRAGMENT_SIZE + PAGE, 1, false),
+        ("reused_buffer_short_page", 0, 17, 0, false),
         ("aligned_with_tail", 0, PAGE, 0, false),
         ("aligned_gap", FRAGMENT_SIZE, PAGE, 0, false),
         ("full_slot", PAGE, FRAGMENT_SIZE - PAGE, 0, false),
@@ -61,6 +63,7 @@ fn new_slots_write_data_gap_and_zero_tail_once() {
         ("unaligned_gap_only", FRAGMENT_SIZE + 13, 0, 0, false),
         ("exact_full_slot", PAGE, FRAGMENT_SIZE, 0, true),
         ("exact_partial_page", PAGE, FRAGMENT_SIZE + 13, 1, true),
+        ("exact_unaligned_length", 0, FRAGMENT_SIZE + 13, 0, true),
     ];
     for use_normal_fd in [false, true] {
         for (name, offset, length, source_offset, exact_chunk_size) in cases {
@@ -95,6 +98,47 @@ fn new_slots_write_data_gap_and_zero_tail_once() {
                 actual[expected.len()..].iter().all(|&byte| byte == 0),
                 "slot tail contains nonzero bytes for {id}"
             );
+        }
+    }
+}
+
+#[test]
+fn first_data_spans_extents_or_follows_an_empty_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_engine(&dir);
+    let mut source = AlignedBuffer::new(4 * FRAGMENT_SIZE);
+    for (index, byte) in source.iter_mut().enumerate() {
+        *byte = (index % 251 + 1) as u8;
+    }
+
+    for use_normal_fd in [false, true] {
+        for source_offset in [0, 1] {
+            // The data of the empty chunk fits in the slot that it already has.
+            for (name, length, num_positions, use_64kib_extents, write_empty) in [
+                ("extents", 3 * FRAGMENT_SIZE + 13, 4, true, false),
+                ("empty", FRAGMENT_SIZE / 2 + 13, 1, false, true),
+            ] {
+                let data = &source[source_offset..][..length];
+                let id = format!("{name}/{use_normal_fd}/{source_offset}");
+                let request = |data: &[u8]| UpdateReq {
+                    length: data.len() as u32,
+                    data: data.as_ptr() as u64,
+                    checksum: crc32c::crc32c(data),
+                    use_64kib_extents,
+                    use_normal_fd,
+                    ..Default::default()
+                };
+                if write_empty {
+                    update(&engine, id.as_bytes(), &mut request(&[]));
+                }
+                let chunk = update(&engine, id.as_bytes(), &mut request(data));
+                assert_eq!(chunk.meta().positions().count(), num_positions, "{id}");
+                let actual = assert_contents(&chunk, data, use_normal_fd);
+                // A write through the scratch buffer into an existing slot does not clear the last page.
+                if source_offset == 0 || use_64kib_extents {
+                    assert!(actual[length..].iter().all(|&byte| byte == 0), "{id}");
+                }
+            }
         }
     }
 }
