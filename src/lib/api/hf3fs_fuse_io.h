@@ -71,6 +71,17 @@ int hf3fs_extract_mount_point(char *hf3fs_mount_point, int size, const char *pat
 // mount's daemon takes that (3fs-virt/iovs/features lists "fd-reg"), and a file in
 // /dev/shm otherwise; HF3FS_USRBIO_FD_REG=0 always uses /dev/shm. io rings follow
 // the same choice.
+//
+// HF3FS_USRBIO_IOV_HUGE_PAGES=yes in the environment asks for 2MiB pages, which make
+// the RDMA registration of a large buffer cheaper, and allocates the whole buffer
+// before returning: -ENOSPC if it does not fit. the kernel gives them only if the
+// system allows it: a memfd needs "advise" in
+// /sys/kernel/mm/transparent_hugepage/shmem_enabled, and /dev/shm needs the mount
+// option huge=advise. otherwise the pages are small. use a multiple of 2MiB for
+// size and block_size, as only whole 2MiB ranges get huge pages. on a host with
+// fragmented memory the call can take longer, because the kernel may compact memory
+// first. io rings and wrapped buffers are not affected. the ShmemPmdMapped line in
+// /proc/<pid>/smaps tells how much of a buffer has huge pages.
 int hf3fs_iovcreate(struct hf3fs_iov *iov, const char *hf3fs_mount_point, size_t size, size_t block_size, int numa);
 int hf3fs_iovcreate2(struct hf3fs_iov *iov,
                      const char *hf3fs_mount_point,

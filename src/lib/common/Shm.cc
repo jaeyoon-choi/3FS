@@ -1,10 +1,16 @@
 #include "Shm.h"
 
+#include <algorithm>
+#include <cstring>
 #include <fcntl.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <numa.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23  // Linux 5.14, missing from older libc headers
+#endif
 
 namespace hf3fs::lib {
 ShmBuf::ShmBuf(const Path &p, size_t sz, size_t bsz, int numa, meta::Uid u, int pr, int pp, bool useShmOpen)
@@ -156,6 +162,30 @@ void ShmBuf::unmapBuf() {
 
     bufStart = nullptr;
   }
+}
+
+int ShmBuf::allocateHugePages() {
+  if (madvise(bufStart, size, MADV_HUGEPAGE) < 0) {
+    XLOG_FIRST_N(WARN, 1, fmt::format("madvise(MADV_HUGEPAGE) on shared memory failed: {}", strerror(errno)));
+  }
+
+  // in chunks, so that mmap() and munmap() in other threads wait for one chunk at most
+  constexpr size_t kChunk = 64 << 20;
+  for (size_t done = 0; done < size; done += kChunk) {
+    if (madvise(bufStart + done, std::min(kChunk, size - done), MADV_POPULATE_WRITE) == 0) {
+      continue;
+    }
+    auto err = errno;
+    if (err == EINVAL) {
+      XLOG_FIRST_N(WARN, 1, "no madvise(MADV_POPULATE_WRITE) before Linux 5.14, usrbio buffers may get small pages");
+      return 0;
+    }
+    // a page that cannot be allocated on a full tmpfs is reported as EFAULT
+    err = err == EFAULT ? ENOSPC : err;
+    XLOGF(ERR, "failed to allocate {} bytes of shared memory: {}", size, strerror(err));
+    return -err;
+  }
+  return 0;
 }
 
 CoTask<std::shared_ptr<storage::client::IOBuffer>> ShmBuf::memh(size_t off) {

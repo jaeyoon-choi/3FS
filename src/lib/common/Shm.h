@@ -35,6 +35,12 @@ struct ShmBuf {
 
   CoTask<void> deregisterForIO();
   void unmapBuf();
+
+  // asks for huge pages for this mapping and allocates all of its pages. call it
+  // before anything touches the buffer: pages that exist already keep their size.
+  // returns 0 or -errno, -ENOSPC when the file system of the buffer is full
+  int allocateHugePages();
+
   bool maybeUnlinkShm() {
     if (owner_) {
       if (useShmOpen) {

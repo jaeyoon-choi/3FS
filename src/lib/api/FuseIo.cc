@@ -175,6 +175,12 @@ std::string iovRegKey(const hf3fs::Uuid &id,
                      is_io_ring && flags != 0 ? fmt::format(".f{:b}", flags) : std::string());
 }
 
+// whether iovs ask for huge pages, see hf3fs_iovcreate()
+bool hugePagesWanted() {
+  auto env = getenv("HF3FS_USRBIO_IOV_HUGE_PAGES");
+  return env && !strcmp(env, "yes");
+}
+
 // creates a memfd buffer and registers it by fd. returns 0, -EOPNOTSUPP when
 // the daemon turns it down (the caller falls back to a /dev/shm path), or
 // another -errno. sets *doorbell to the write end of an io ring's doorbell
@@ -216,6 +222,13 @@ int iovcreateByFd(struct hf3fs_iov *iov,
     numa_tonode_memory(buf, size, numa);
   }
   auto shm = std::make_unique<hf3fs::lib::ShmBuf>(buf, size, block_size, id);
+  // before the registration: the daemon touches every page once it has the buffer
+  if (!is_io_ring && hugePagesWanted()) {
+    auto res = shm->allocateHugePages();
+    if (res < 0) {
+      return res;
+    }
+  }
 
   auto target = fmt::format("fd:{}", fd);
   int doorbellWrite = -1;
@@ -427,6 +440,17 @@ int hf3fs_iovcreate_general(struct hf3fs_iov *iov,
       delete shm;
     }
   };
+
+  // before the registration: the daemon touches every page once it has the buffer
+  if (!is_io_ring && hugePagesWanted()) {
+    auto res = shm->allocateHugePages();
+    if (res < 0) {
+      if (!use_shm_open) {
+        ::unlink(p.c_str());  // the destructor removes /dev/shm files only
+      }
+      return res;
+    }
+  }
 
   hf3fs::Path target;
   if (use_shm_open) {
