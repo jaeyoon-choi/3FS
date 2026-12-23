@@ -196,6 +196,66 @@ TEST_F(TestHotChunkCache, InlineChunksAreExcludedFromTopK) {
   }
 }
 
+// Inline chunks and missing chunks need no disk read, so they must not depend on the AIO worker.
+TEST_F(TestHotChunkCache, InMemoryReadsSkipAioQueue) {
+  auto &components = StorageServerHelper::components(*storageServers_.front());
+  const ChunkId inlineChunkId(3, 0);
+  const ChunkId diskChunkId(3, 1);
+  const ChunkId missingChunkId(3, 2);
+  std::vector<uint8_t> data(1_KB, 0x5A);
+  std::vector<uint8_t> output(4 * data.size());
+  auto dataReg = storageClient_->registerIOBuffer(data.data(), data.size());
+  ASSERT_OK(dataReg);
+  auto dataBuffer = std::move(*dataReg);
+  auto outputReg = storageClient_->registerIOBuffer(output.data(), output.size());
+  ASSERT_OK(outputReg);
+  auto outputBuffer = std::move(*outputReg);
+  auto writeIO = storageClient_->createWriteIO(firstChainId_,
+                                               inlineChunkId,
+                                               0,
+                                               data.size(),
+                                               setupConfig_.chunk_size(),
+                                               data.data(),
+                                               &dataBuffer,
+                                               UpdateFlags::InlineChunk,
+                                               "" /*expectedTag*/,
+                                               "" /*desiredTag*/);
+  folly::coro::blockingWait(storageClient_->write(writeIO, flat::UserInfo(), client::WriteOptions()));
+  ASSERT_OK(writeIO.result.lengthInfo);
+  ASSERT_OK(writeToChunk(firstChainId_, diskChunkId, data).lengthInfo);
+
+  client::ReadOptions options;
+  options.set_enableChecksum(true);
+  auto readChunks = [&](std::vector<ChunkId> chunkIds) {
+    std::fill(output.begin(), output.end(), 0);
+    std::vector<client::ReadIO> reads;
+    for (const auto &chunkId : chunkIds) {
+      reads.push_back(storageClient_->createReadIO(firstChainId_,
+                                                   chunkId,
+                                                   0,
+                                                   data.size(),
+                                                   output.data() + reads.size() * data.size(),
+                                                   &outputBuffer));
+    }
+    folly::coro::blockingWait(storageClient_->batchRead(reads, flat::UserInfo(), options));
+    for (size_t i = 0; i < reads.size(); ++i) {
+      SCOPED_TRACE(i);
+      if (chunkIds[i] == missingChunkId) {
+        ASSERT_ERROR(reads[i].result.lengthInfo, StorageClientCode::kChunkNotFound);
+      } else {
+        ASSERT_RESULT_EQ(data.size(), reads[i].result.lengthInfo);
+        EXPECT_TRUE(std::ranges::equal(std::span(output).subspan(i * data.size(), data.size()), data));
+      }
+    }
+  };
+  readChunks({missingChunkId, diskChunkId, inlineChunkId, diskChunkId});
+
+  // With no AIO thread, a job that is still queued never completes and this test hangs.
+  ASSERT_OK(components.verifyWorker.stopAndJoin());
+  ASSERT_OK(components.aioReadWorker.stopAndJoin());
+  readChunks({inlineChunkId, missingChunkId, inlineChunkId});
+}
+
 TEST_F(TestHotChunkCache, ReadHotChunkFromCache) {
   auto chainId = firstChainId_;
   ChunkId chunkId(1, 1);
@@ -320,7 +380,7 @@ TEST_F(TestHotChunkCache, MixedBatchReadWithCachedUnalignedTail) {
     reads.push_back(
         storageClient_->createReadIO(firstChainId_, hotChunk, hotLength, readLength, eofDestination, &buffer));
     // Each of these reads covers two checksum fragments. Together with the other hits
-    // they put this batch over the read-pool budget so the AIO worker serves the hits.
+    // they put this batch over the read-pool budget so the AIO worker serves the last hits.
     for (int i = 0; i < extraInlineReads; ++i) {
       reads.push_back(storageClient_->createReadIO(firstChainId_, hotChunk, hotOffset, readLength, nullptr, nullptr));
     }

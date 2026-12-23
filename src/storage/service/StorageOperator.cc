@@ -46,7 +46,7 @@ struct QosDiskCharge {
 namespace {
 
 // Bound how much fragment verification and copying a batch can do on a read-pool thread.
-constexpr auto kReadPoolCacheBytes = 1_MB;
+constexpr auto kReadPoolInMemoryBytes = 1_MB;
 
 monitor::OperationRecorder storageReadPrepareTarget{"storage.read_prepare_target",
                                                     std::nullopt,
@@ -691,7 +691,6 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
   // already in memory, so only other reads contribute to the top-k statistics.
   auto &hotChunkCache = components_.hotChunkCache;
   bool hasCachedReads = false;
-  uint64_t cachedAlignedBytes = 0;
   std::vector<std::pair<AioReadJob *, folly::fbstring>> populateJobs;
   SCOPE_EXIT {
     for (const auto &[job, key] : populateJobs) {
@@ -717,7 +716,6 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
         if (auto entry = hotChunkCache.lookup(cacheKey, *chunk); entry && entry->data.size() == state.chunkLen) {
           state.cacheEntry = std::move(entry);
           hasCachedReads = true;
-          cachedAlignedBytes += job.alignedLength();
           continue;  // cached chunks are excluded from the top-k statistics.
         }
         components_.topChunks.add(key.vChainId.chainId, key.chunkId);
@@ -734,7 +732,6 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
       }
     }
   }
-  const bool serveCacheHitsOnReadPool = hasCachedReads && cachedAlignedBytes <= kReadPoolCacheBytes;
 
   // NIC-level read bandwidth limiting. Charge reads transmitted through either legacy
   // RDMA write or RDMA pull. Reads with neither an rdmabuf nor the pull flag are returned
@@ -849,12 +846,24 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
       batch.finish(&*it);
     }
   } else {
-    // 4. Start AIO jobs. Dispatch small cache reads on the read pool while disk I/O proceeds.
+    // 4. Start AIO jobs. Jobs without a disk read complete on the read pool below, so they do not wait for the
+    // disk I/O of other batches in the AIO queue.
     auto recordGuard = storageAioEnqueueRecoder.record();
-    const auto filter =
-        serveCacheHitsOnReadPool ? AioReadJobIterator::Filter::Uncached : AioReadJobIterator::Filter::All;
+    uint64_t readPoolBytes = 0;
+    for (AioReadJobIterator it(&batch); it; it++) {
+      auto &state = it->state();
+      if (it->needsDiskRead()) continue;
+      const uint64_t length = state.cacheEntry ? it->alignedLength() : state.dataLength;
+      const uint64_t bytes = readPoolBytes + (state.preparedResult.hasError() ? 0 : length);
+      if (bytes <= kReadPoolInMemoryBytes) {
+        readPoolBytes = bytes;
+        state.servedOnReadPool = true;
+      }
+    }
+    // The AIO worker resets the start time when it takes a job. Do the same for a batch that it never sees.
+    batch.resetStartTime();
     for (uint32_t start = 0; start < batch.size(); start += jobSplitSize) {
-      AioReadJobIterator jobs(&batch, start, jobSplitSize, filter);
+      AioReadJobIterator jobs(&batch, start, jobSplitSize, AioReadJobIterator::Filter::AioOnly);
       if (jobs) {
         co_await components_.aioReadWorker.enqueue(jobs);
       }
@@ -864,11 +873,9 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
 
   auto waitAioAndPostRecordGuard = storageWaitAioAndPostRecoder.record(tags);
   auto waitAioRecordGuard = storageWaitAioRecoder.record(tags);
-  if (serveCacheHitsOnReadPool) {
-    for (AioReadJobIterator it(&batch); it; it++) {
-      if (it->state().cacheEntry) {
-        it->setCachedResult();
-      }
+  for (AioReadJobIterator it(&batch); it; it++) {
+    if (it->state().servedOnReadPool) {
+      it->tryCompleteInMemory();
     }
   }
   co_await batch.complete();

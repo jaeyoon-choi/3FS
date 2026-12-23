@@ -381,6 +381,25 @@ void AioReadJob::setCachedResult() {
   setResult(state_.dataLength);
 }
 
+bool AioReadJob::needsDiskRead() const {
+  return state_.preparedResult && !inlineData() && !state_.cacheEntry && state_.dataLength != 0;
+}
+
+bool AioReadJob::tryCompleteInMemory() {
+  if (UNLIKELY(!state_.preparedResult)) {
+    setResult(makeError(std::move(state_.preparedResult.error())));
+  } else if (auto data = inlineData()) {
+    setInlineResult(*data);
+  } else if (state_.cacheEntry) {
+    setCachedResult();
+  } else if (state_.dataLength == 0) {
+    setResult(0);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 BatchReadJob::BatchReadJob(std::span<const ReadIO> readIOs, std::span<IOResult> results, ChecksumType checksumType)
     : checksumType_(checksumType) {
   auto batchSize = readIOs.size();

@@ -49,6 +49,12 @@ class AioReadJob {
   void setInlineResult(std::string_view inlineData);
   void setCachedResult();
 
+  // False if the outcome is already known: a preparation error, inline data, a cache hit or an empty
+  // range. Valid after `updateReadLength`.
+  bool needsDiskRead() const;
+  // Complete the job if it needs no disk read. Returns false otherwise.
+  bool tryCompleteInMemory();
+
   // Expand the aligned read range to cover the whole chunk (for hot chunk cache population):
   // the AioReadWorker then reads the full chunk into the local buffer in one shot, while the
   // client-visible data range is unchanged. Must be called after `updateReadLength` and
@@ -100,6 +106,8 @@ class AioReadJob {
     // set when the read hits the hot chunk cache; the shared_ptr keeps the cached data alive
     // even if the entry is evicted from the cache while this job is in flight.
     std::shared_ptr<const HotChunkCacheEntry> cacheEntry{};
+    // set before the batch is enqueued; the AIO threads must not touch such a job.
+    bool servedOnReadPool = false;
     folly::small_vector<ReadSegment, 1> readSegments{};
     size_t finishedReadSegments = 0;
     Result<Void> readResult{Void{}};
@@ -159,7 +167,7 @@ class BatchReadJob {
 
 class AioReadJobIterator {
  public:
-  enum class Filter { All, Uncached };
+  enum class Filter { All, AioOnly };
 
   AioReadJobIterator() = default;
   AioReadJobIterator(BatchReadJob *batch)
@@ -170,7 +178,7 @@ class AioReadJobIterator {
         begin_(start),
         end_(std::min((uint32_t)batch->jobs_.size(), start + size)),
         filter_(filter) {
-    skipCachedJobs();
+    skipReadPoolJobs();
   }
 
   operator bool() const { return begin_ < end_; }
@@ -179,7 +187,7 @@ class AioReadJobIterator {
   AioReadJob *operator->() { return &batch_->jobs_[begin_]; }
   AioReadJob *operator++(int) {
     auto *job = &batch_->jobs_[begin_++];
-    skipCachedJobs();
+    skipReadPoolJobs();
     return job;
   }
 
@@ -187,9 +195,9 @@ class AioReadJobIterator {
   auto resetStartTime() { startTime_ = RelativeTime::now(); }
 
  private:
-  void skipCachedJobs() {
-    if (filter_ == Filter::Uncached) {
-      while (begin_ < end_ && batch_->jobs_[begin_].state().cacheEntry) {
+  void skipReadPoolJobs() {
+    if (filter_ == Filter::AioOnly) {
+      while (begin_ < end_ && batch_->jobs_[begin_].state().servedOnReadPool) {
         ++begin_;
       }
     }

@@ -122,20 +122,7 @@ void IoUringStatus::collect() {
   while (availableToSubmit() && hasUnfinishedBatchReadJob()) {
     if (pendingJob_ == nullptr) {
       auto &job = *iterator_++;
-      if (UNLIKELY(!job.state().preparedResult)) {
-        job.setResult(makeError(std::move(job.state().preparedResult.error())));
-        continue;
-      }
-      if (auto inlineData = job.inlineData()) {
-        job.setInlineResult(*inlineData);
-        continue;
-      }
-      if (job.state().cacheEntry) {
-        job.setCachedResult();
-        continue;
-      }
-      if (job.state().dataLength == 0) {
-        job.setResult(0);
+      if (job.tryCompleteInMemory()) {
         continue;
       }
       auto prepared = job.prepareReadSegments();
