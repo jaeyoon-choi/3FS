@@ -324,6 +324,11 @@ std::vector<Op *> StorageClientImpl::selectRoutingTargetForOps(ClientRequestCont
         }
       }
 
+      op->otherTargetAvailable = reachableTargets.size() > 1 && !op->preferredTargetId;
+      if (op->otherTargetAvailable && op->failedTargetId) {
+        std::erase_if(reachableTargets, [&](const auto &target) { return target.targetId == *op->failedTargetId; });
+      }
+
       // A fail-fast op should still make one real attempt per user request. On the initial
       // round, probe a cooldown target when every serving target is cooling down; after that
       // attempt fails, exclude cooldown targets so the retry round returns kChainUnavailable.

@@ -251,6 +251,10 @@ class OpBase {
   /// When set, selectRoutingTargetForOps will route this op to the specified target
   /// instead of using the TargetSelectionStrategy. The target must be in servingTargets.
   std::optional<TargetId> preferredTargetId;
+
+  /// The target that did not respond in the last attempt. A retry uses another target if the chain has one.
+  std::optional<TargetId> failedTargetId;
+  bool otherTargetAvailable = false;
 };
 
 template <typename ResultType>

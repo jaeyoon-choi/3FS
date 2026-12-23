@@ -36,6 +36,9 @@ class ExponentialBackoffRetry {
     return waitTime;
   }
 
+  /// Start again from the initial wait time. The retry budget does not change.
+  void resetWaitTime() { nextWaitTime_ = initWaitTime_; }
+
   hf3fs::SteadyTime getStartTime() const { return startTime_; }
 
   std::chrono::milliseconds getElapsedTime() const {

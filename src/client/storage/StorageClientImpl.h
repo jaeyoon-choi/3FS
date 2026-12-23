@@ -1032,7 +1032,11 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
   if (ops.empty()) co_return;
 
   std::vector<Op *> pendingOps(begin(ops), end(ops));
-  for (auto &op : pendingOps) op->resetResult();
+  for (auto &op : pendingOps) {
+    op->resetResult();
+    op->failedTargetId.reset();
+    op->otherTargetAvailable = false;
+  }
 
   while (!pendingOps.empty()) {
     requestTimeout = backoffRetry.getWaitTime();
@@ -1128,6 +1132,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
     std::unordered_set<TargetOnChain> succeededTargets;
     bool staleRoutingInfo = false;
     bool hasConnectTimeout = false;
+    bool retryAtOnce = false;
 
     {
       auto chanBatch = chanAllocator_.batch();
@@ -1169,12 +1174,16 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
             op->releaseChannel(chanBatch);
           } else {
             remainingOps.push_back(op);
+            // Go to another target at once, but only on the first retry. Later retries back off as usual.
+            if (retryCount == 0 && op->otherTargetAvailable && op->targetTempUnavailable()) retryAtOnce = true;
           }
 
-          if (op->targetTempUnavailable())
+          if (op->targetTempUnavailable()) {
             failedTargets.emplace(op->routingTarget.targetInfo.targetId,
                                   op->routingTarget.chainId,
                                   op->routingTarget.chainVer);
+            op->failedTargetId = op->routingTarget.targetInfo.targetId;
+          }
 
           staleRoutingInfo |= (op->statusCode() == StorageClientCode::kTargetOffline ||
                                op->statusCode() == StorageClientCode::kRoutingVersionMismatch);
@@ -1286,7 +1295,9 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
     reportNumRetriedOps(remainingOps, requestCtx);
     pendingOps.swap(remainingOps);
 
-    auto sleepTime = waitTime;
+    // The next wait time is not doubled if this round did not wait.
+    if (retryAtOnce) backoffRetry.resetWaitTime();
+    auto sleepTime = retryAtOnce ? 0_ms : waitTime;
     if (sleepTime.count() > 1)
       sleepTime = std::chrono::milliseconds(folly::Random::rand64(sleepTime.count() / 2, sleepTime.count() + 1));
     retryCount++;

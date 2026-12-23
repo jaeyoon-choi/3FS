@@ -309,6 +309,67 @@ TEST_F(TestStorageClientSideError, FailFastReadProbesCooldownSingleReplicaOnce) 
   ASSERT_EQ(userData, readData);
 }
 
+class TestReplicaFailover : public UnitTestFabric, public ::testing::Test {
+ protected:
+  TestReplicaFailover()
+      : UnitTestFabric(SystemSetupConfig{128_KB /*chunkSize*/,
+                                         1 /*numChains*/,
+                                         2 /*numReplicas*/,
+                                         2 /*numStorageNodes*/,
+                                         {folly::fs::temp_directory_path()}}) {}
+
+  void SetUp() override {
+    net::test::SetupIB::SetUpTestSuite();
+    ASSERT_TRUE(setUpStorageSystem());
+  }
+
+  void TearDown() override { tearDownStorageSystem(); }
+};
+
+TEST_F(TestReplicaFailover, ReadGoesToOtherReplicaAtOnce) {
+  std::vector<uint8_t> userData(1_KB, 0xFF);
+  auto writeResult = writeToChunk(firstChainId_, ChunkId(1, 1), userData, 0, userData.size());
+  ASSERT_RESULT_EQ(userData.size(), writeResult.lengthInfo);
+
+  // Make the tail unreachable. Routing still says that it serves.
+  flat::TargetId tail;
+  ASSERT_TRUE(updateRoutingInfo([&](auto &routingInfo) {
+    tail = routingInfo.getChain(firstChainId_)->targets.back().targetId;
+    auto nodeId = *routingInfo.getTarget(tail)->nodeId;
+    routingInfo.nodes[nodeId].app.serviceGroups.front().endpoints.front().port = 0;
+  }));
+
+  // One backoff takes at least 5 seconds.
+  ReadOptions options;
+  options.retry().set_init_wait_time(10_s);
+  options.retry().set_max_wait_time(10_s);
+  options.retry().set_max_retry_time(30_s);
+  options.targetSelection().set_mode(TargetSelectionMode::PreferTail);
+
+  std::vector<uint8_t> readData(userData.size());
+  auto start = SteadyClock::now();
+  auto readResult = readFromChunk(firstChainId_, ChunkId(1, 1), readData, 0, readData.size(), options);
+  ASSERT_LT(SteadyClock::now() - start, 4_s);
+  ASSERT_RESULT_EQ(userData.size(), readResult.lengthInfo);
+  ASSERT_EQ(userData, readData);
+
+  // A read that must use the failed target still backs off.
+  auto regRes = storageClient_->registerIOBuffer(readData.data(), readData.size());
+  ASSERT_OK(regRes);
+  auto ioBuffer = std::move(*regRes);
+  auto readIO =
+      storageClient_->createReadIO(firstChainId_, ChunkId(1, 1), 0, readData.size(), readData.data(), &ioBuffer);
+  readIO.preferredTargetId = tail;
+  options.retry().set_init_wait_time(2_s);
+  options.retry().set_max_wait_time(2_s);
+  options.retry().set_max_retry_time(2_s);
+  start = SteadyClock::now();
+  folly::coro::blockingWait(storageClient_->read(readIO, flat::UserInfo(), options));
+  ASSERT_GE(SteadyClock::now() - start, 900_ms);
+  ASSERT_FALSE(readIO.result.lengthInfo);
+  ASSERT_NE(readIO.statusCode(), StorageClientCode::kRoutingError);  // the retry did not exclude the target
+}
+
 TEST_F(TestStorageClientSideError, InvalidDataRange) {
   std::vector<uint8_t> userData(1_KB, 0xFF);
 
