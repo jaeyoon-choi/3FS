@@ -431,6 +431,7 @@ rules = []
 check_fast_path_deser_batch_size = 32
 check_fast_path_resolve_batch_size = 32
 check_update_all_replicas_access_ts = false
+coalesce_updates = true
 direct_write_ec_threshold = '64KB'
 ec_read_extra_fragments = 0
 ec_read_full_scan_fail_fast_if_chain_unavailable = false

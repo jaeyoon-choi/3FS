@@ -10,6 +10,7 @@
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/logging/xlog.h>
 #include <gtest/gtest.h>
+#include <map>
 #include <memory>
 #include <set>
 #include <thread>
@@ -1528,6 +1529,212 @@ TEST_F(KvCacheClientTest, BatchRemove) {
     ASSERT_EQ(readResults.size(), 1u);
     ASSERT_OK(readResults[0]);
     ASSERT_FALSE(readResults[0]->has_value()) << "Blob batch-rm-" << i << " should have been removed";
+  }
+}
+
+// Parameterized over coalesce_updates. Both values must give the same results.
+class KvCacheRemoveBatchTest : public KvCacheClientTest, public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(kvConfig_.set_coalesce_updates(GetParam()));
+    ASSERT_TRUE(kvConfig_.txn_retry().set_max_retry_time(3_s));
+  }
+  void TearDown() override {
+    KvCacheClientConfig defaults;
+    ASSERT_TRUE(kvConfig_.set_coalesce_updates(defaults.coalesce_updates()));
+    ASSERT_TRUE(kvConfig_.txn_retry().set_max_retry_time(defaults.txn_retry().max_retry_time()));
+  }
+
+  static KvBlobKey writeBlob(const std::string &name, bool ec) {
+    std::vector<uint8_t> data;
+    generateRandomData(data, ec ? randomECSize() : randomCRSize());
+    std::vector<uint8_t> bufData(ec ? ecBufSize(data.size(), ecData_, ecParity_) : 64 * 1024, 0);
+    memcpy(bufData.data(), data.data(), data.size());
+    KvBlobKey key(name, name, 0);
+    KvBlobUpdate update(key, net::RDMABuf::createFromUserBuffer(bufData.data(), bufData.size()), data.size());
+    auto wr = folly::coro::blockingWait(kvClient_->write(kTestTable, {&update, 1}));
+    EXPECT_TRUE(wr[0]) << wr[0].error().describe();
+    return key;
+  }
+
+  // Blob infos with an explicit chain. Like the GC worker, use the scan time as the access time bound,
+  // because the replicas of a chain may record the same write in different seconds.
+  static std::map<std::string, KvBlobInfo> listInfos(const std::string &prefix) {
+    std::map<std::string, KvBlobInfo> infos;
+    const uint64_t scanTime = UtcClock::now().toSeconds();
+    for (auto chainId : crChains_) {
+      auto list = folly::coro::blockingWait(kvClient_->listBlobs(kTestTable, chainId));
+      EXPECT_TRUE(list) << list.error().describe();
+      for (auto &blob : list->blobs) {
+        if (!blob.key.key.starts_with(prefix)) continue;
+        blob.meta.accessTimestamp = AccessTimestamp((scanTime << 32) | scanTime);
+        infos[blob.key.key] = blob;
+      }
+    }
+    return infos;
+  }
+
+  // Raw count of the KvCache chunks left on a set of chains.
+  static size_t countChunks(const std::vector<flat::ChainId> &chains, uint8_t prefix) {
+    auto client = fsClient_->storage_client();
+    size_t total = 0;
+    for (auto chainId : chains) {
+      auto op = client->createListChunksOp(chainId,
+                                           storage::ChunkId(std::string(1, prefix)),
+                                           storage::ChunkId(std::string(1, prefix + 1)),
+                                           10000);
+      folly::coro::blockingWait(client->listChunks({&op, 1}, {}));
+      EXPECT_TRUE(op.status()) << op.status().describe();
+      total += op.result.chunkMetaVec.size();
+    }
+    return total;
+  }
+  static size_t countFragments() { return countChunks(ecChains_, kvcache::detail::KvECFragmentChunk); }
+  static size_t countGcChunks() { return countChunks(crChains_, kvcache::detail::KvGcChunk); }
+};
+
+INSTANTIATE_TEST_SUITE_P(CoalesceUpdates, KvCacheRemoveBatchTest, ::testing::Bool());
+
+TEST_P(KvCacheRemoveBatchTest, RemovesEveryChunk) {
+  const int numBlobs = 16;
+  const auto fragmentsBefore = countFragments();
+  const auto gcBefore = countGcChunks();
+  for (int i = 0; i < numBlobs; i++) writeBlob(fmt::format("rmb-all-{}", i), i % 2 == 0);
+  ASSERT_EQ(countFragments(), fragmentsBefore + numBlobs / 2 * (ecData_ + ecParity_));
+
+  auto infos = listInfos("rmb-all-");
+  ASSERT_EQ(infos.size(), (size_t)numBlobs);
+  std::vector<KvBlobInfo> targets;
+  for (auto &[name, info] : infos) targets.push_back(info);
+  auto results = folly::coro::blockingWait(kvClient_->remove(kTestTable, targets));
+  ASSERT_EQ(results.size(), (size_t)numBlobs);
+  size_t i = 0;
+  for (auto &[name, info] : infos) {
+    auto &result = results[i++];
+    ASSERT_OK(result);
+    ASSERT_TRUE(result->removedMeta.has_value());
+    ASSERT_EQ(result->removedMeta->etag, info.meta.etag) << "result order must match the request order";
+    ASSERT_EQ(result->gcInfo.has_value(), info.meta.storageType == StorageType::EC);
+  }
+  ASSERT_TRUE(listInfos("rmb-all-").empty());
+  ASSERT_EQ(countFragments(), fragmentsBefore);
+  ASSERT_EQ(countGcChunks(), gcBefore);
+}
+
+// One bad blob must neither fail its siblings nor lose its own error.
+TEST_P(KvCacheRemoveBatchTest, ReportsEachFailure) {
+  for (int i = 0; i < 6; i++) writeBlob(fmt::format("rmb-mix-good-{}", i), i % 2 == 0);
+  auto missingKey = writeBlob("rmb-mix-missing", true);
+  writeBlob("rmb-mix-stale", false);
+  auto gcKey = writeBlob("rmb-mix-gc", true);
+  auto readKey = writeBlob("rmb-mix-read", false);
+  auto infos = listInfos("rmb-mix-");
+  ASSERT_EQ(infos.size(), 10u);
+
+  ASSERT_OK(folly::coro::blockingWait(kvClient_->remove(kTestTable, {&missingKey, 1}))[0]);
+  infos["rmb-mix-stale"].meta.etag = "not-the-current-etag";
+  ASSERT_OK(folly::coro::blockingWait(kvClient_->injectGcChunkForTest(kTestTable, gcKey, true, false)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // access timestamps have second granularity
+  KvBlobReadReq readReq(readKey, net::RDMABuf{});
+  ASSERT_OK(folly::coro::blockingWait(kvClient_->read(kTestTable, {&readReq, 1}, true))[0]);
+
+  std::vector<KvBlobInfo> targets;
+  std::vector<std::string> names;
+  for (auto &[name, info] : infos) {
+    targets.push_back(info);
+    names.push_back(name);
+  }
+  auto results = folly::coro::blockingWait(kvClient_->remove(kTestTable, targets));
+  for (size_t i = 0; i < names.size(); i++) {
+    auto code = results[i] ? StatusCode::kOK : results[i].error().code();
+    if (names[i] == "rmb-mix-missing") {
+      EXPECT_EQ(code, StorageClientCode::kChunkNotFound);
+    } else if (names[i] == "rmb-mix-stale") {
+      EXPECT_EQ(code, StorageClientCode::kStaleVersion);
+    } else if (names[i] == "rmb-mix-gc") {
+      EXPECT_EQ(code, StorageClientCode::kTxnPermanentError);
+    } else if (names[i] == "rmb-mix-read") {
+      EXPECT_EQ(code, StorageClientCode::kChunkAccessTimestampMismatch);
+    } else {
+      EXPECT_EQ(code, StatusCode::kOK) << names[i];
+    }
+  }
+  auto left = listInfos("rmb-mix-");
+  EXPECT_EQ(left.size(), 3u);
+  EXPECT_TRUE(left.contains("rmb-mix-stale") && left.contains("rmb-mix-gc") && left.contains("rmb-mix-read"));
+
+  // Leave nothing behind for the chunk counts of the other tests.
+  for (auto &[name, info] : left) {
+    ASSERT_OK(folly::coro::blockingWait(kvClient_->remove(kTestTable, {&info.key, 1}))[0]);
+  }
+}
+
+// A read updates the access time on the replica that serves it. If that is not the head, the rejection comes from the
+// successor. Several rounds, because the replica is chosen at random.
+TEST_P(KvCacheRemoveBatchTest, RejectedByOneReplica) {
+  for (int round = 0; round < 8; round++) {
+    for (int i = 0; i < 4; i++) writeBlob(fmt::format("rmb-rep-good-{}", i), i % 2 == 0);
+    auto readKey = writeBlob("rmb-rep-read", false);
+    auto infos = listInfos("rmb-rep-");
+    ASSERT_EQ(infos.size(), 5u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // access timestamps have second granularity
+    KvBlobReadReq readReq(readKey, net::RDMABuf{});
+    ASSERT_OK(folly::coro::blockingWait(kvClient_->read(kTestTable, {&readReq, 1}, true))[0]);
+
+    std::vector<KvBlobInfo> targets;
+    for (auto &[name, info] : infos) targets.push_back(info);
+    auto results = folly::coro::blockingWait(kvClient_->remove(kTestTable, targets));
+    for (size_t i = 0; i < targets.size(); i++) {
+      if (targets[i].key.key == "rmb-rep-read") {
+        ASSERT_ERROR(results[i], StorageClientCode::kChunkAccessTimestampMismatch);
+      } else {
+        ASSERT_OK(results[i]);
+      }
+    }
+    auto left = listInfos("rmb-rep-");
+    ASSERT_EQ(left.size(), 1u);
+    ASSERT_TRUE(left.contains("rmb-rep-read"));
+    ASSERT_OK(folly::coro::blockingWait(kvClient_->remove(kTestTable, {&readKey, 1}))[0]);
+  }
+}
+
+// The same blob twice in one call: exactly one removal succeeds.
+TEST_P(KvCacheRemoveBatchTest, DuplicateTargets) {
+  for (int i = 0; i < 4; i++) writeBlob(fmt::format("rmb-dup-{}", i), i % 2 == 0);
+  auto infos = listInfos("rmb-dup-");
+  std::vector<KvBlobInfo> targets;
+  for (auto &[name, info] : infos) targets.insert(targets.end(), 2, info);
+  auto results = folly::coro::blockingWait(kvClient_->remove(kTestTable, targets));
+  for (size_t i = 0; i < results.size(); i += 2) {
+    EXPECT_EQ((bool)results[i] + (bool)results[i + 1], 1) << targets[i].key.key;
+  }
+  ASSERT_TRUE(listInfos("rmb-dup-").empty());
+}
+
+// Injected errors and duplicate deliveries: every blob is gone in the end and nothing leaks.
+TEST_P(KvCacheRemoveBatchTest, FaultInjection) {
+  const auto fragmentsBefore = countFragments();
+  const auto gcBefore = countGcChunks();
+  for (int round = 0; round < 5; round++) {
+    for (int i = 0; i < 8; i++) writeBlob(fmt::format("rmb-fi-{}", i), i % 2 == 0);
+    auto infos = listInfos("rmb-fi-");
+    std::vector<KvBlobInfo> targets;
+    for (auto &[name, info] : infos) targets.push_back(info);
+    {
+      FAULT_INJECTION_SET(20, 5);
+      auto results = folly::coro::blockingWait(kvClient_->remove(kTestTable, targets));
+      ASSERT_EQ(results.size(), targets.size());
+      for (auto &result : results) {
+        // A committed removal whose reply was lost shows up as not found on the retry.
+        if (!result) EXPECT_EQ(result.error().code(), StorageClientCode::kChunkNotFound);
+      }
+    }
+    ASSERT_TRUE(listInfos("rmb-fi-").empty());
+    for (auto chainId : crChains_) {
+      ASSERT_OK(folly::coro::blockingWait(kvClient_->scanAndGC(kTestTable, chainId, std::nullopt, 1000, 0)));
+    }
+    ASSERT_EQ(countFragments(), fragmentsBefore);
+    ASSERT_EQ(countGcChunks(), gcBefore);
   }
 }
 

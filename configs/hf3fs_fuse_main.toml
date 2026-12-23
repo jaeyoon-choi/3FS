@@ -850,6 +850,7 @@ targetIndex = 0
 trafficZone = ''
 
 [storage_io.write]
+coalesceMultiUpdates = false
 enableChecksum = true
 skipDeduplication = false
 

@@ -79,6 +79,11 @@ enable_check_fast_path = true
 # When enabled, issue parallel batchRead requests to the head and tail. Either may succeed.
 check_update_all_replicas_access_ts = false
 
+# Send the updates of a batch call that go to the same chain as one request (default). If the reply
+# of a combined request is lost, a conditional removal may report kChunkNotFound for a blob that it
+# removed. Set to false to send one request for each atomic group.
+coalesce_updates = true
+
 # Parallel batch size for building entries from requests on the check fast path.
 # Zero (default) runs serially in the current coroutine. A positive N processes batches of N in parallel.
 # check_fast_path_resolve_batch_size = 0

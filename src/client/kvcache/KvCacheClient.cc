@@ -79,6 +79,7 @@ txn::TransactionOptions KvCacheClient::buildTxnOptions(const ApiTxnPolicy &polic
 
   txnOptions.read().set_enableChecksum(enableChecksumOnRead);
   txnOptions.write().set_enableChecksum(true);
+  txnOptions.write().set_coalesceMultiUpdates(kvConfig_.coalesce_updates());
   return txnOptions;
 }
 

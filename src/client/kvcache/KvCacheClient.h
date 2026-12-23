@@ -1195,6 +1195,12 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// false: use the original transaction-based read path for check operations.
   CONFIG_HOT_UPDATED_ITEM(enable_check_fast_path, true);
 
+  /// Send the updates of a batch call that go to the same chain as one request. All atomic groups of this client
+  /// have conditions that fail after the group was executed once. If the reply of a combined request is lost, the
+  /// retry therefore reports that failure: a conditional removal returns kChunkNotFound although it removed the
+  /// blob, and the periodic GC scan removes its fragments.
+  CONFIG_HOT_UPDATED_ITEM(coalesce_updates, true);
+
   /// Send check batchRead to both head and tail targets to update access timestamps on all replicas.
   CONFIG_HOT_UPDATED_ITEM(check_update_all_replicas_access_ts, false);
 

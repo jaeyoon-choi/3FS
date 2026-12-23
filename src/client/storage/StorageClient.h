@@ -251,6 +251,9 @@ class OpBase {
   /// When set, selectRoutingTargetForOps will route this op to the specified target
   /// instead of using the TargetSelectionStrategy. The target must be in servingTargets.
   std::optional<TargetId> preferredTargetId;
+
+  /// Do not put this op in a batch with other ops.
+  bool sendAlone = false;
 };
 
 template <typename ResultType>
@@ -672,6 +675,10 @@ class WriteOptions : public hf3fs::ConfigBase<WriteOptions> {
   CONFIG_HOT_UPDATED_ITEM(enableChecksum, true);
   // A retry may execute the entire update request again when this is enabled.
   CONFIG_HOT_UPDATED_ITEM(skipDeduplication, false);
+  // Send the multi updates of one call that go to the same chain as one atomic request. If the reply of a combined
+  // request is lost, the server cannot recognize the retry and checks the conditions of each update again. Use it
+  // only for updates whose conditions fail after they were executed once.
+  CONFIG_HOT_UPDATED_ITEM(coalesceMultiUpdates, false);
 
  public:
   bool verifyChecksum() const {

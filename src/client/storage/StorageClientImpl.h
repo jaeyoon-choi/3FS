@@ -107,8 +107,11 @@ class MultiIO : public OpBase<IOResult> {
       return;
     }
 
-    // Default to the first failed IO; prefer one with a permanent error.
-    const IO *failed = failedIOs.front();
+    // Default to the first failed IO that was not just aborted because of another one; prefer one with a permanent
+    // error.
+    const auto cause =
+        std::find_if(failedIOs.begin(), failedIOs.end(), [](const IO *io) { return !io->abortedByBatch(); });
+    const IO *failed = cause != failedIOs.end() ? *cause : failedIOs.front();
     for (const auto *io : failedIOs) {
       if (io->hasPermanentError() || (failFastIfChainUnavailable && io->chainUnavailable())) {
         failed = io;

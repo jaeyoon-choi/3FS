@@ -944,6 +944,7 @@ std::vector<std::vector<Op *>> buildBatchesFromOps(ClientRequestContext &request
                 batchBytes + dataLen >= avgBatchBytes && remainingBytes > maxBatchBytes - batchBytes;
             split = splitToBalanceChunks || splitToBalanceBytes;
           }
+          split |= op->sendAlone || batchOps.back()->sendAlone;
         }
         if (chunkIdConflict || split) {
           // add a batch of ops
@@ -3871,11 +3872,11 @@ CoTryTask<void> StorageClientImpl::batchMultiUpdateWithoutRetry(ClientRequestCon
 
   // select storage target for each IO and group by node id
 
-  const bool reallocateChannel = config_.traffic_control().reallocate_channel();
+  const bool combine = config_.traffic_control().reallocate_channel() || options.coalesceMultiUpdates();
   auto batchingStart = hf3fs::SteadyClock::now();
   auto batches = buildBatchesFromOps(requestCtx,
                                      targetedOps,
-                                     reallocateChannel ? config_.traffic_control().write().max_batch_size() : 1U,
+                                     combine ? config_.traffic_control().write().max_batch_size() : 1U,
                                      config_.traffic_control().write().max_batch_bytes(),
                                      config_.traffic_control().write().random_shuffle_requests(),
                                      config_.traffic_control().write().batch_packing_mode(),
@@ -3933,8 +3934,10 @@ CoTryTask<void> StorageClientImpl::batchMultiUpdateWithoutRetry(ClientRequestCon
       co_return false;
     }
 
-    // Reserve new channels after RDMA admission. Existing retry channels retain their tags.
+    // Reserve new channels after RDMA admission. Existing retry channels retain their tags. A combined request cannot
+    // keep its channel, because a retry may combine other multi updates.
     const auto firstMultiUpdate = multiUpdates.front();
+    const bool reallocateChannel = config_.traffic_control().reallocate_channel() || multiUpdates.size() > 1;
     bool channelAllocated;
     {
       auto chanBatch = chanAllocator_.batch();
@@ -3970,6 +3973,22 @@ CoTryTask<void> StorageClientImpl::batchMultiUpdateWithoutRetry(ClientRequestCon
 
     for (auto &multiUpdate : multiUpdates) {
       multiUpdate->updateStatus(false /*allowPartialSuccess*/);
+    }
+
+    // Combine again only what was aborted because of another multi update. Anything else that failed goes alone, so
+    // that an error which is retried cannot hold up the others.
+    for (auto &multiUpdate : multiUpdates) {
+      if (multiUpdate->failure() && !multiUpdate->abortedByBatch()) multiUpdate->sendAlone = true;
+    }
+    // The head reports which update it rejected, but a rejection by a later replica reaches the client as the same
+    // error on every update. Send each of them alone then, so that only the rejected one fails.
+    const auto code = updateOps.front()->statusCode();
+    if (multiUpdates.size() > 1 && code != StatusCode::kOK &&
+        std::all_of(updateOps.begin(), updateOps.end(), [&](auto *op) { return op->statusCode() == code; })) {
+      for (auto &multiUpdate : multiUpdates) multiUpdate->sendAlone = true;
+      if (isPermanentError(code) && code != StorageClientCode::kRequestCanceled) {
+        setErrorCodeOfOps(multiUpdates, Status(StorageClientCode::kAbortedByBatch));
+      }
     }
 
     if (reallocateChannel) {
