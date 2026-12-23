@@ -658,12 +658,12 @@ class StorageClientImpl : public StorageClient {
                                    const flat::UserInfo &userInfo,
                                    const WriteOptions &options);
 
-  CoTryTask<void> sendWriteRequestsSequentially(ClientRequestContext &requestCtx,
-                                                const std::vector<WriteIO *> &writeIOs,
-                                                std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo,
-                                                NodeId nodeId,
-                                                const flat::UserInfo &userInfo,
-                                                const WriteOptions &options);
+  CoTryTask<void> sendWriteRequests(ClientRequestContext &requestCtx,
+                                    const std::vector<WriteIO *> &writeIOs,
+                                    std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo,
+                                    NodeId nodeId,
+                                    const flat::UserInfo &userInfo,
+                                    const WriteOptions &options);
 
   CoTryTask<void> queryLastChunkWithoutRetry(ClientRequestContext &requestCtx,
                                              const std::vector<QueryLastChunkOp *> &ops,

@@ -116,6 +116,55 @@ TEST_P(TestStorageClientInterface, BatchWrite) {
   }
 }
 
+// Overlapping writes to one chunk are applied in the order of the batch, although other chunks are written
+// concurrently. A chunk that cannot be written does not affect the others.
+TEST_P(TestStorageClientInterface, BatchWriteKeepsOrderPerChunk) {
+  // The Blob client runs one transaction for each write, so it gives no order.
+  if (setupConfig_.client_impl_type() != StorageClient::ImplementationType::RPC) GTEST_SKIP();
+  WriteOptions options;
+  options.set_enableChecksum(false);  // keep the wrong checksum
+  options.retry().set_init_wait_time(2_s);
+  const bool hasBadChunk = !options.verifyChecksum();  // debug builds always compute the checksum again
+  const size_t numChunks = 20, writesPerChunk = 4, badChunk = 5, size = setupConfig_.chunk_size();
+  std::vector<uint8_t> memoryBlock(size * numChunks * writesPerChunk);
+  for (size_t i = 0; i < numChunks * writesPerChunk; i++) {
+    std::fill_n(memoryBlock.begin() + i * size, size, uint8_t(i + 1));
+  }
+  auto regRes = storageClient_->registerIOBuffer(&memoryBlock[0], memoryBlock.size());
+  ASSERT_OK(regRes);
+  auto ioBuffer = std::move(*regRes);
+  std::vector<WriteIO> writeIOs;
+  for (size_t round = 0; round < writesPerChunk; round++) {
+    for (size_t chunk = 0; chunk < numChunks; chunk++) {
+      auto data = &memoryBlock[(round * numChunks + chunk) * size];
+      writeIOs.push_back(
+          storageClient_->createWriteIO(firstChainId_, ChunkId(1000, chunk), 0, size, size, data, &ioBuffer));
+      if (hasBadChunk && chunk == badChunk && round == 1) {
+        auto checksum = ChecksumInfo::create(clientConfig_.chunk_checksum_type(), data, size);
+        checksum.value ^= 1;
+        writeIOs.back().checksum = checksum;
+      }
+    }
+  }
+  folly::coro::blockingWait(storageClient_->batchWrite(writeIOs, flat::UserInfo(), options));
+
+  std::vector<uint8_t> readBlock(size);
+  for (size_t chunk = 0; chunk < numChunks; chunk++) {
+    SCOPED_TRACE(chunk);
+    if (hasBadChunk && chunk == badChunk) {
+      ASSERT_OK(writeIOs[chunk].result.lengthInfo);
+      ASSERT_ERROR(writeIOs[numChunks + chunk].result.lengthInfo, StorageClientCode::kChecksumMismatch);
+      continue;
+    }
+    for (size_t round = 0; round < writesPerChunk; round++) {
+      ASSERT_OK(writeIOs[round * numChunks + chunk].result.lengthInfo);
+    }
+    ASSERT_OK(readFromChunk(firstChainId_, ChunkId(1000, chunk), readBlock, 0, size).lengthInfo);
+    const uint8_t last = (writesPerChunk - 1) * numChunks + chunk + 1;
+    ASSERT_TRUE(std::all_of(readBlock.begin(), readBlock.end(), [&](auto v) { return v == last; }));
+  }
+}
+
 TEST_P(TestStorageClientInterface, BatchWriteNew) {
   // register a block of memory
   size_t numWriteIOs = 3;

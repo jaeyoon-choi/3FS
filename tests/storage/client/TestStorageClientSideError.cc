@@ -309,6 +309,44 @@ TEST_F(TestStorageClientSideError, FailFastReadProbesCooldownSingleReplicaOnce) 
   ASSERT_EQ(userData, readData);
 }
 
+// The writes of a batch are sent concurrently, but an unreachable node does not get all of them.
+TEST_F(TestStorageClientSideError, BatchWriteStopsAtUnreachableNode) {
+  const size_t numWrites = 64, size = 1_KB;
+  std::vector<uint8_t> data(size, 0xFF);
+  auto regRes = storageClient_->registerIOBuffer(data.data(), data.size());
+  ASSERT_OK(regRes);
+  auto ioBuffer = std::move(*regRes);
+  ASSERT_TRUE(updateRoutingInfo([&](auto &routingInfo) {
+    routingInfo.nodes.begin()->second.app.serviceGroups.front().endpoints.front().port = 0;
+  }));
+
+  std::vector<WriteIO> writeIOs;
+  for (size_t i = 0; i < numWrites; i++) {
+    writeIOs.push_back(storageClient_->createWriteIO(firstChainId_,
+                                                     ChunkId(1, i),
+                                                     0 /*offset*/,
+                                                     size,
+                                                     setupConfig_.chunk_size(),
+                                                     data.data(),
+                                                     &ioBuffer));
+  }
+  // The retry budget allows one round.
+  WriteOptions options;
+  options.retry().set_init_wait_time(2_s);
+  options.retry().set_max_wait_time(2_s);
+  options.retry().set_max_retry_time(2_s);
+  folly::coro::blockingWait(storageClient_->batchWrite(writeIOs, flat::UserInfo(), options));
+
+  // The client sets this message for a write that was not sent before it gave up.
+  size_t numSent = 0;
+  for (const auto &writeIO : writeIOs) {
+    ASSERT_FALSE(writeIO.result.lengthInfo);
+    numSent += writeIO.status().message() != "Request timeout during retry";
+  }
+  ASSERT_GT(numSent, 1);
+  ASSERT_LE(numSent, clientConfig_.traffic_control().write().max_concurrent_requests_per_server());
+}
+
 TEST_F(TestStorageClientSideError, InvalidDataRange) {
   std::vector<uint8_t> userData(1_KB, 0xFF);
 

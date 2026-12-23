@@ -2001,8 +2001,7 @@ CoTryTask<void> StorageClientImpl::batchWriteWithoutRetry(ClientRequestContext &
       co_return false;
     }
 
-    auto statusCode =
-        co_await sendWriteRequestsSequentially(requestCtx, batchIOs, routingInfo, nodeId, userInfo, options);
+    auto statusCode = co_await sendWriteRequests(requestCtx, batchIOs, routingInfo, nodeId, userInfo, options);
 
     if (reallocateChannel) releaseChannelsForOps(chanAllocator_, batchIOs);
     co_return bool(statusCode);
@@ -2357,13 +2356,12 @@ CoTryTask<WriteRsp> StorageClientImpl::sendBatchRequest<UpdateOp, WriteReq, Writ
   co_return response;
 }
 
-CoTryTask<void> StorageClientImpl::sendWriteRequestsSequentially(
-    ClientRequestContext &requestCtx,
-    const std::vector<WriteIO *> &writeIOs,
-    std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo,
-    NodeId nodeId,
-    const flat::UserInfo &userInfo,
-    const WriteOptions &options) {
+CoTryTask<void> StorageClientImpl::sendWriteRequests(ClientRequestContext &requestCtx,
+                                                     const std::vector<WriteIO *> &writeIOs,
+                                                     std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo,
+                                                     NodeId nodeId,
+                                                     const flat::UserInfo &userInfo,
+                                                     const WriteOptions &options) {
   auto nodeInfo = getNodeInfo(routingInfo, hf3fs::flat::NodeId(nodeId));
 
   if (!nodeInfo) {
@@ -2387,9 +2385,45 @@ CoTryTask<void> StorageClientImpl::sendWriteRequestsSequentially(
   status_code_t firstError = StatusCode::kOK;
   auto startTime = hf3fs::SteadyClock::now();
 
-  for (auto &writeIO : writeIOs) {
-    co_await sendWriteRequest(requestCtx, writeIO, *nodeInfo, userInfo, options);
+  // Writes to one chunk keep their order and stop at the first error. A permanent error does not affect other
+  // chunks. After any other error the node may be unreachable or overloaded, so the rest waits for the next round.
+  std::vector<std::vector<WriteIO *>> writesByChunk;
+  std::map<std::pair<ChainId, ChunkId>, size_t> chunkIndex;
+  for (auto writeIO : writeIOs) {
+    auto [it, inserted] =
+        chunkIndex.try_emplace({writeIO->routingTarget.chainId, writeIO->chunkId}, writesByChunk.size());
+    if (inserted) writesByChunk.emplace_back();
+    writesByChunk[it->second].push_back(writeIO);
+  }
+  // The batch already holds one permit of both limits. An extra request takes only permits that are free and
+  // returns them after each chunk, so waiting batches come first and the limits still hold.
+  std::atomic<size_t> nextChunk = 0;
+  std::atomic<bool> stopped = false;
+  auto sendChunks = [&](bool extra) -> CoTask<void> {
+    while (true) {
+      SemaphoreGuard perServerReq(writeConcurrencyLimit_.getPerServerSemaphore(nodeId));
+      SemaphoreGuard concurrentReq(writeConcurrencyLimit_.getConcurrencySemaphore());
+      if (extra && !(perServerReq.tryWait() && concurrentReq.tryWait())) co_return;
+      const auto index = nextChunk++;
+      if (index >= writesByChunk.size()) co_return;
+      for (auto writeIO : writesByChunk[index]) {
+        if (stopped) co_return;
+        co_await sendWriteRequest(requestCtx, writeIO, *nodeInfo, userInfo, options);
+        if (writeIO->statusCode() != StatusCode::kOK) {
+          if (!isPermanentError(writeIO->statusCode())) stopped = true;
+          break;
+        }
+        releaseChannelsForOp(chanAllocator_, writeIO);
+      }
+    }
+  };
+  const size_t maxRequests = config_.traffic_control().write().max_concurrent_requests_per_server();
+  std::vector<CoTask<void>> tasks;
+  tasks.push_back(sendChunks(false));
+  while (tasks.size() < std::min(maxRequests, writesByChunk.size())) tasks.push_back(sendChunks(true));
+  co_await folly::coro::collectAllRange(std::move(tasks));
 
+  for (auto &writeIO : writeIOs) {
     XLOGF_IF(DFATAL,
              writeIO->statusCode() == StorageClientCode::kDuplicateUpdate,
              "[BUG] Operation {} {} has an unexpected status code: {}, routing target: {}",
@@ -2412,7 +2446,6 @@ CoTryTask<void> StorageClientImpl::sendWriteRequestsSequentially(
       auto opNumChunks = writeIO->numProcessedChunks();
       totalDataLen += opResultLen;
       totalNumChunks += opNumChunks;
-      releaseChannelsForOp(chanAllocator_, writeIO);
 
       if (writeIO->inlineXmit) {
         inlineTxOps++;
@@ -2424,8 +2457,7 @@ CoTryTask<void> StorageClientImpl::sendWriteRequestsSequentially(
         rdmabuf_bytes_per_operation->addSample(opResultLen);
       }
     } else {
-      firstError = writeIO->statusCode();
-      break;
+      if (firstError == StatusCode::kOK) firstError = writeIO->statusCode();
     }
   }
 
