@@ -675,12 +675,14 @@ struct KvExecutionContextWrapper {
   CoTask<void> batchRead(std::span<ReadIO> readIOs,
                          bool failFastIfChainUnavailable,
                          const IOStepTag &step,
-                         bool failFastIfBandwidthThrottled = false) {
+                         bool failFastIfBandwidthThrottled = false,
+                         bool failFastIfTargetUnavailable = false) {
     if (readIOs.empty()) co_return;
     monitor::ScopedLatencyWriter lat(io_latency, step.tagSet);
     io_num_ops.addSample(readIOs.size(), step.tagSet);
     for (auto &read : readIOs) {
       read.failFastIfBandwidthThrottled = failFastIfBandwidthThrottled;
+      read.failFastIfTargetUnavailable = failFastIfTargetUnavailable;
     }
     FAULT_INJECTION_SET_FACTOR(readIOs.size());
     if (FAULT_INJECTION()) {

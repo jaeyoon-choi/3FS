@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "client/kvcache/KvCacheClient.h"
+#include "client/kvcache/Metrics.h"
 #include "client/storage/StorageClient.h"
+#include "client/storage/StorageClientMetrics.h"
 #include "common/utils/Coroutine.h"
 #include "common/utils/FaultInjection.h"
 #include "common/utils/Result.h"
@@ -2459,6 +2461,59 @@ TEST_F(KvCacheFragmentLossTest, ReconstructOnReadRepairsMissingFragment) {
   auto &rsp2 = **readResults2[0];
   ASSERT_EQ(rsp2.dataLength, data.size());
   ASSERT_EQ(memcmp(readBufData2.data(), data.data(), data.size()), 0);
+}
+
+TEST_F(KvCacheFragmentLossTest, ReadECDoesNotWaitForFailedNode) {
+  const size_t serverIdx = crServers_;  // the first EC server
+  auto storageConfig = storageConfig_;
+  storageConfig.retry().set_cooldown_secs_after_failure(60);
+  KvCacheClient client(kvConfig_, storageConfig, *fsClient_->mgmtd_client());
+  ASSERT_OK(client.start(folly::getGlobalCPUExecutor()));
+  SCOPE_EXIT { client.stop(); };
+
+  std::vector<uint8_t> data;
+  generateRandomData(data, randomECSize());
+  std::vector<uint8_t> bufData(ecBufSize(data.size(), ecData_, ecParity_));
+  auto rdmaBuf = net::RDMABuf::createFromUserBuffer(bufData.data(), bufData.size());
+
+  std::vector<KvBlobKey> keys;
+  for (size_t i = 0; i < 48; i++) {
+    auto name = fmt::format("fail-{}", i);
+    keys.emplace_back(name, name, 0);
+    memcpy(bufData.data(), data.data(), data.size());
+    KvBlobUpdate update(keys.back(), rdmaBuf, data.size());
+    auto results = folly::coro::blockingWait(client.write(kTestTable, {&update, 1}));
+    ASSERT_OK(results[0]);
+  }
+
+  auto collect = [](monitor::CountRecorder &recorder) {
+    std::vector<monitor::Sample> samples;
+    recorder.collectAndClean(samples, false);
+    int64_t sum = 0;
+    for (const auto &sample : samples) sum += sample.number();
+    return sum;
+  };
+  collect(num_read_ec_full_scan);
+  collect(storage::client::num_retried_ops);
+
+  // Read before mgmtd marks the node as failed.
+  cluster_->killStorage(serverIdx);
+  for (const auto &key : keys) {
+    std::fill(bufData.begin(), bufData.end(), 0);
+    KvBlobReadReq req(key, rdmaBuf);
+    auto results = folly::coro::blockingWait(client.read(kTestTable, {&req, 1}, false));
+    ASSERT_OK(results[0]);
+    ASSERT_TRUE(*results[0]);
+    ASSERT_EQ(memcmp(bufData.data(), data.data(), data.size()), 0);
+  }
+
+  // The failed node holds a fragment of every blob. Its targets are not selected once in cooldown.
+  const auto numTargets = cluster_->nodeTargets(cluster_->nodeIds()[serverIdx]).size();
+  const auto numScans = collect(num_read_ec_full_scan);
+  ASSERT_EQ(collect(storage::client::num_retried_ops), 0);
+  ASSERT_GE(numScans, 1);
+  ASSERT_LE(numScans, numTargets * storageConfig.retry().max_failures_before_failover());
+  ASSERT_OK(cluster_->restartStorage(serverIdx));
 }
 
 TEST_F(KvCacheFragmentLossTest, ReconstructOnReadDisabled) {

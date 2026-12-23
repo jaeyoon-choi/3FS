@@ -154,6 +154,15 @@ class App {
     }
   }
 
+  /// Die without telling mgmtd, like a crash.
+  void kill() {
+    if (subprocess_) {
+      subprocess_->kill();
+      subprocess_->wait();
+      subprocess_ = std::nullopt;
+    }
+  }
+
   ~App() { stop_and_join(); }
 
   const flat::FbsAppInfo &appInfo() const { return appInfo_; }
@@ -244,6 +253,8 @@ class Cluster {
   Result<flat::NodeId> restartStorage(size_t index);
 
   Result<flat::NodeId> stopStorage(size_t index);
+
+  void killStorage(size_t index) { storages_[index]->kill(); }
 
   Result<Void> restartEcWorkers();
 

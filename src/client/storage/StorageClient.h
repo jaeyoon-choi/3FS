@@ -198,7 +198,8 @@ class OpBase {
 
   virtual bool hasPermanentError() const {
     return isPermanentError(statusCode()) || (failFastIfChainUnavailable && chainUnavailable()) ||
-           (failFastIfBandwidthThrottled && bandwidthThrottled());
+           (failFastIfBandwidthThrottled && bandwidthThrottled()) ||
+           (failFastIfTargetUnavailable && targetTempUnavailable());
   }
   virtual bool hasFastRetryError() const { return isFastRetryError(statusCode()); }
   virtual bool targetTempUnavailable() const { return isTemporarilyUnavailable(statusCode()); }
@@ -247,6 +248,7 @@ class OpBase {
   std::string_view callerInfo;  // upper-layer caller tag for debug logging
   bool failFastIfChainUnavailable = false;
   bool failFastIfBandwidthThrottled = false;
+  bool failFastIfTargetUnavailable = false;  // for a caller that can do without this target, like an EC read
 
   /// When set, selectRoutingTargetForOps will route this op to the specified target
   /// instead of using the TargetSelectionStrategy. The target must be in servingTargets.
