@@ -34,6 +34,8 @@ monitor::CountRecorder num_txn_retry_errors{"kvcache_client.num_txn_retry_errors
 monitor::CountRecorder num_read_cr{"kvcache_client.num_read_cr", true};
 monitor::CountRecorder num_read_ec{"kvcache_client.num_read_ec", true};
 monitor::CountRecorder num_read_ec_full_scan{"kvcache_client.num_read_ec_full_scan", true};
+monitor::CountRecorder num_read_ec_prefetch_hit{"kvcache_client.num_read_ec_prefetch_hit", true};
+monitor::CountRecorder num_read_ec_prefetch_miss{"kvcache_client.num_read_ec_prefetch_miss", true};
 monitor::CountRecorder num_ec_reconstruct{"kvcache_client.num_ec_reconstruct", true};
 monitor::CountRecorder num_ec_reconstruct_needed{"kvcache_client.num_ec_reconstruct_needed", true};
 monitor::CountRecorder num_ec_decoded{"kvcache_client.num_ec_decoded", true};

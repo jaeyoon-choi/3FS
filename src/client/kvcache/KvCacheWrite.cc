@@ -101,7 +101,7 @@ CoTask<std::vector<Result<KvWriteRsp>>> KvCacheClient::write(const std::string &
   std::vector<BlobWriteCtx> writeCtxs;
   writeCtxs.reserve(blobs.size());
   for (size_t i = 0; i < blobs.size(); i++) {
-    writeCtxs.push_back({Uuid::random().asString(), folly::Random::rand32(), std::nullopt, std::nullopt});
+    writeCtxs.push_back({Uuid::random().asString(), ecOffsetSeedOf(blobs[i].key), std::nullopt, std::nullopt});
   }
 
   auto results = co_await startTransactions<KvBlobUpdate, KvWriteRsp>(
@@ -377,7 +377,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeCR(KvExecutionContextWrapper &con
 // ============================================================================
 
 Result<KvCacheClient::EcWriteDecision> KvCacheClient::decideEcWrite(const ResolvedTableConfig &config,
-                                                                    const KvBlobUpdate &blob,
+                                                                    const KvBlobKey &key,
                                                                     flat::ChainId chainId,
                                                                     uint32_t crChainIdx,
                                                                     uint32_t ecOffsetSeed) {
@@ -389,14 +389,14 @@ Result<KvCacheClient::EcWriteDecision> KvCacheClient::decideEcWrite(const Resolv
   bool usePerBlob = false;
   if (config.per_blob_ec_group.has_value()) {
     usePerBlob = config.per_blob_ec_group->random_mode_select ? folly::Random::oneIn(2)
-                                                              : shouldUsePerBlobEc(blob.key.key,
-                                                                                   blob.key.root,
+                                                              : shouldUsePerBlobEc(key.key,
+                                                                                   key.root,
                                                                                    config.per_blob_ec_group->root_ratio,
                                                                                    config.per_blob_ec_group->key_ratio);
   }
   // Construct the chosen group only (chains are resolved per-attempt by the caller, since routing
   // may refresh between retries). Both branches yield a KvCacheEcGroup.
-  auto groupResult = usePerBlob ? allocatePerBlobEcGroup(config, blob.key.key, crChainIdx, ecOffsetSeed)
+  auto groupResult = usePerBlob ? allocatePerBlobEcGroup(config, key.key, crChainIdx, ecOffsetSeed)
                                 : buildImplicitEcGroup(chainId, /*meta=*/nullptr, ecOffsetSeed);
   RETURN_ON_ERROR(groupResult);
   return EcWriteDecision{usePerBlob, std::move(*groupResult)};
@@ -541,10 +541,10 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
 
   // Decide per-blob vs implicit and the EC group ONCE, then persist in writeCtx so retries reuse
   // the exact same decision (deterministic on the key, so also stable across overwrites). The group
-  // is cached too — its random ecGroupId/ecOffset MUST NOT drift across retries, or a retry would
+  // is cached too — its ecGroupId/ecOffset MUST NOT drift across retries, or a retry would
   // write to different chains and orphan a prior attempt's fragments. See decideEcWrite.
   if (!writeCtx.ecDecision) {
-    auto decision = decideEcWrite(config, blob, chainId, crChainIdx, writeCtx.ecOffsetSeed);
+    auto decision = decideEcWrite(config, blob.key, chainId, crChainIdx, writeCtx.ecOffsetSeed);
     CO_RETURN_ON_ERROR(decision);
     writeCtx.ecDecision = std::move(*decision);
   }

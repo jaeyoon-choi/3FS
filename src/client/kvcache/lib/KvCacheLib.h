@@ -108,9 +108,9 @@ struct ReadRequest {
   /// NUMA mode: a request without a buffer carries no NUMA affinity — it is exempt from the batch
   /// NUMA validation, and a batch consisting only of such requests runs on a round-robin executor.
   std::shared_ptr<IoBufHandle> buf;
-  /// Data length in bytes. The RDMA implementation ignores it (the actual length comes from the
-  /// blob's MetaChunk); the in-memory implementation uses it as the copy upper bound, so callers
-  /// should still set it to the number of bytes they expect to read.
+  /// Number of bytes the caller expects to read. For the RDMA implementation it is only a hint: the actual
+  /// length comes from the blob's MetaChunk, but with ec_read_with_length_hint and the right value, EC fragments
+  /// are read together with the MetaChunk. The in-memory implementation uses it as the copy upper bound.
   /// For EC blobs with RS(k,m), buf size must be at least dataLength * (k+m) / k
   /// to hold both data and parity fragments.
   uint64_t dataLength = 0;
@@ -295,8 +295,8 @@ class HF3FS_KVCACHE_API KvCacheLibTable {
   virtual std::vector<Result<ReadResponse>> check(const BlobKey *keys, size_t count, uint64_t timeout_us) = 0;
 
   /// Batch read (blocking). ReadRequest::buf must be set unless the blob is zero-length;
-  /// ReadRequest::dataLength is ignored by the RDMA implementation and used as the copy upper
-  /// bound by the in-memory one (see ReadRequest).
+  /// ReadRequest::dataLength is a hint for the RDMA implementation and the copy upper bound for the
+  /// in-memory one (see ReadRequest).
   /// @param options  Per-call execution options (timeout and ReadMode).
   ///
   /// Note: not found will return ChunkNotFound status.

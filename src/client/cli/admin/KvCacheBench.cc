@@ -177,6 +177,7 @@ CoTryTask<Void> verifyBatch(BenchContext &ctx,
     reqs.emplace_back(makeKey(ctx.prefix, keyIdx, ctx.treeDepth), rdmaBuf.subrange(dataOffset, ctx.bufSizePerBlob));
   }
 
+  for (auto &req : reqs) req.expectedLength = ctx.blobSize;
   auto results = co_await ctx.client.read(ctx.table, reqs, false, ctx.timeout, ctx.skipUpdateAccessTs);
   for (size_t i = 0; i < results.size(); ++i) {
     auto ok = co_await checkResult(ctx, results[i]);
@@ -281,6 +282,7 @@ CoTryTask<ReadBatchResult> readBatch(BenchContext &ctx,
     }
   }
 
+  for (auto &req : reqs) req.expectedLength = ctx.blobSize;
   auto results = co_await ctx.client.read(ctx.table, reqs, ctx.metaOnly, ctx.timeout, ctx.skipUpdateAccessTs);
   ReadBatchResult out;
   for (size_t i = 0; i < results.size(); ++i) {

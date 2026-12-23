@@ -223,6 +223,8 @@ extern monitor::CountRecorder num_txn_retry_errors;
 extern monitor::CountRecorder num_read_cr;
 extern monitor::CountRecorder num_read_ec;
 extern monitor::CountRecorder num_read_ec_full_scan;
+extern monitor::CountRecorder num_read_ec_prefetch_hit;   // no second round of fragment reads was needed
+extern monitor::CountRecorder num_read_ec_prefetch_miss;  // a second round was needed, or there is no EC blob
 extern monitor::CountRecorder num_ec_reconstruct;
 extern monitor::CountRecorder num_ec_reconstruct_needed;
 extern monitor::CountRecorder num_ec_decoded;

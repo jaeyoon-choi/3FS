@@ -150,6 +150,9 @@ struct KvBlobReadReq {
   KvBlobKey key;
   net::RDMABuf buffer;  // RDMA buffer (user-provided, data will be read into buffer.ptr())
 
+  /// Length of the blob if the caller knows it, 0 if not. It is only a hint, see ec_read_with_length_hint.
+  uint64_t expectedLength = 0;
+
   KvBlobReadReq() = default;
   KvBlobReadReq(KvBlobKey key, net::RDMABuf buffer)
       : key(std::move(key)),
@@ -232,8 +235,8 @@ struct KvCRReadResult {
 };
 
 /// The EC write decision for a single blob, fixed on the first attempt and reused on
-/// every retry. usePerBlob and the chosen group are random on first compute, so they MUST
-/// persist across retries (same reason as ecOffsetSeed) — otherwise a retry would write to
+/// every retry. usePerBlob and the chosen group depend on the config, which may change between
+/// attempts, so they MUST persist across retries — otherwise a retry would write to
 /// a different group/chains and orphan the previous attempt's fragments. Chains are NOT
 /// cached (recomputed from `group` each attempt, since routing may refresh).
 struct EcWriteDecision {
@@ -435,6 +438,16 @@ struct KvExecutionContextWrapper {
         options(options),
         config(config),
         ioTagCache(ioTagCache) {}
+
+  /// A wrapper for batchRead in a concurrent sub-coroutine. It has its own chunkIO and does not copy the
+  /// settings that batchRead does not use.
+  KvExecutionContextWrapper fork() const {
+    KvExecutionContextWrapper sub(client, userInfo, options, config, ioTagCache);
+    sub.ctx = ctx;
+    sub.maxMetaChunkSize = maxMetaChunkSize;
+    sub.crChains = crChains;
+    return sub;
+  }
 
   /// Create a whole-chunk read for the given KvChunkType.
   ReadIO createGet(const ChainId &chainId,
@@ -948,6 +961,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
   CONFIG_HOT_UPDATED_ITEM(enable_reconstruct_on_read, std::optional<double>(std::nullopt));
   CONFIG_HOT_UPDATED_ITEM(ec_read_prefer_data_fragments, std::optional<double>(std::nullopt));
   CONFIG_HOT_UPDATED_ITEM(ec_read_extra_fragments, std::optional<uint32_t>(std::nullopt));
+  CONFIG_HOT_UPDATED_ITEM(ec_read_with_length_hint, std::optional<bool>(std::nullopt));
   CONFIG_HOT_UPDATED_ITEM(read_cr_buffer_size, std::optional<Size>(std::nullopt));
   CONFIG_HOT_UPDATED_ITEM(max_meta_chunk_size, std::optional<Size>(std::nullopt));
   // Per-table uid override — overrides the uid from the UserInfo passed to KvCacheClient constructor.
@@ -1052,6 +1066,7 @@ struct ResolvedTableConfig {
   double enable_reconstruct_on_read;
   double ec_read_prefer_data_fragments;
   uint32_t ec_read_extra_fragments;
+  bool ec_read_with_length_hint;
   bool ec_read_full_scan_fail_fast_if_chain_unavailable;
   Size read_cr_buffer_size;
   Size max_meta_chunk_size;
@@ -1167,6 +1182,12 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// Must be <= m (parity count). Clamped to available chain count at runtime.
   /// Default 0 preserves existing behavior (read exactly k).
   CONFIG_HOT_UPDATED_ITEM(ec_read_extra_fragments, 0u);
+
+  /// If the caller gives the length of a blob, read the fragments of an EC blob together with the MetaChunk.
+  /// These reads are wasted if the blob does not exist or the length is wrong. Older clients wrote blobs with a
+  /// random rotation of the EC group, so most of those blobs are also read twice. Enable this only when most
+  /// blobs were written by clients that derive the rotation from the key.
+  CONFIG_HOT_UPDATED_ITEM(ec_read_with_length_hint, false);
 
   /// EC read full-scan: when a read fails with kChainUnavailable, treat it as a permanent
   /// error (abandon immediately, no retry) instead of retrying. Default false.
@@ -1658,6 +1679,17 @@ class KvCacheClient {
                                    ReadFlags metaReadFlags = ReadFlags{},
                                    const IOStepTag *ioTag = nullptr);
 
+  /// Fragments read before the MetaChunk is known. readEC uses the fragments that belong to the version that
+  /// the MetaChunk names, and reads a missing or mismatching one again.
+  struct EcPrefetch {
+    ResolvedEcGroup group;
+    uint32_t fragmentLen = 0;
+    std::vector<uint32_t> indices;
+    std::unique_ptr<IOBuffer> buffer;    // reads point to it
+    std::unique_ptr<ReadQuorum> quorum;  // needs no read, so a read that failed is not retried
+    std::vector<ReadIO> reads;
+  };
+
   /// EC read normal path: select k fragments, verify etag, decode.
   /// Returns decoded data on success; enters full scan on etag mismatch.
   /// Ref: blob readEC() in blob/ECRead.cc — but KvCache does NOT retry on
@@ -1667,7 +1699,15 @@ class KvCacheClient {
                          const ChunkId &blobId,
                          const KvBlobKey &blobKey,
                          const KvCacheBlobMeta &meta,
-                         net::RDMABuf buffer);
+                         net::RDMABuf buffer,
+                         EcPrefetch *prefetch = nullptr);
+
+  /// Prepare the fragment reads that are sent together with the MetaChunk read.
+  /// Returns nullopt if the layout cannot be predicted from the key and req.expectedLength.
+  std::optional<EcPrefetch> prepareEcPrefetch(KvExecutionContextWrapper &context,
+                                              const KvBlobReadReq &req,
+                                              const CrChainSelection &crChain,
+                                              const ChunkId &blobId);
 
   /// EC read full-scan path: read all k+m fragments, group by etag,
   /// decode from k matching fragments. Reuses already-classified fragment states from
@@ -1727,7 +1767,7 @@ class KvCacheClient {
   /// the group is built via allocatePerBlobEcGroup (per-blob) or buildImplicitEcGroup (implicit).
   /// Result is cached in BlobWriteCtx so every retry reuses the identical decision/group.
   Result<EcWriteDecision> decideEcWrite(const ResolvedTableConfig &config,
-                                        const KvBlobUpdate &blob,
+                                        const KvBlobKey &key,
                                         flat::ChainId chainId,
                                         uint32_t crChainIdx,
                                         uint32_t ecOffsetSeed);

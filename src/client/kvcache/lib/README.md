@@ -300,8 +300,10 @@ host process; the SDK does not install crash handlers.
 - **EC buffer sizing**: `dataLength` is actual data size; `buf.size()` must be >= `dataLength * (k+m) / k` to hold parity.
 - **Zero-length blobs**: `dataLength = 0` writes a metadata-only blob (MetaChunk only, no data chunk).
   `WriteRequest.buf` / `ReadRequest.buf` may be `nullptr`; a read returns `ReadResponse.dataLength == 0`.
-  Note `ReadRequest.dataLength` is ignored by the RDMA implementation (the length comes from the
-  blob's metadata) and is only used as a copy bound by the in-memory implementation.
+  Note `ReadRequest.dataLength` is only a hint for the RDMA implementation (the length comes from the
+  blob's metadata) and the copy bound of the in-memory implementation. Set it to the number of bytes
+  you expect to read. With `ec_read_with_length_hint`, the RDMA implementation then reads EC fragments
+  together with the metadata.
   In NUMA mode, a request without a buffer carries no NUMA affinity: it is exempt from the batch
   NUMA validation, and a batch made up entirely of such requests runs on a round-robin NUMA
   executor. A request **with** a buffer must still carry a valid `numa_node` (`-1` is rejected as

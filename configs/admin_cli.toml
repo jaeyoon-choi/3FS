@@ -159,6 +159,7 @@ direct_write_ec_threshold = '64KB'
 ec_read_extra_fragments = 0
 ec_read_full_scan_fail_fast_if_chain_unavailable = false
 ec_read_prefer_data_fragments = 1.0
+ec_read_with_length_hint = false
 enable_check_fast_path = true
 enable_checksum_on_read = true
 enable_log_blob_not_found = true

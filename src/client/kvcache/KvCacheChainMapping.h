@@ -76,6 +76,13 @@ inline bool shouldUsePerBlobEc(const std::string &key, const std::string &root, 
 //       KvCache computes key→CR chain internally via configurable mapper.
 // ============================================================================
 
+/// Seed of the per-blob EC ring rotation. A pure function of the key, so a reader can predict which
+/// chain holds which fragment. The MetaChunk still records the rotation that was used.
+inline uint32_t ecOffsetSeedOf(const KvBlobKey &key) {
+  constexpr uint32_t kSeed = 0x65634f66;  // distinct from the seeds of the chain mappers
+  return folly::hash::SpookyHashV2::Hash32(key.key.data(), key.key.size(), kSeed);
+}
+
 /// Result of mapping a key to a CR chain: the chain's index within the chain table
 /// plus the resolved ChainId (chains[index]). The index is needed by the per-blob EC
 /// group allocator (groupIdx = index / cr_group_size).

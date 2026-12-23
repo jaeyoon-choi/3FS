@@ -295,6 +295,9 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   auto blobId = blobKeyToChunkId(physicalKey);
   XLOGF_IF(FATAL, !isKvBlobId(blobId), "BUG: blobId has invalid prefix, key={}", req.key);
 
+  std::optional<EcPrefetch> prefetch;
+  if (!metaOnly) prefetch = prepareEcPrefetch(context, req, *crChainResult, blobId);
+
   // Read CR state. For metaOnly, only read MetaChunk.
   // GcChunk is not needed on the read path — it is only used by write/remove/GC.
   // When read_cr_buffer_size == 0, skip DataChunk in the initial probe — only read data
@@ -312,19 +315,36 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   if (req.buffer.size() < config.direct_write_ec_threshold) {
     probeLen = req.buffer.size();
   }
-  if (!metaOnly && probeLen > 0) {
+  // The prefetched fragments go to the same buffer.
+  if (!metaOnly && probeLen > 0 && !prefetch) {
     crReadMask |= kReadData;
     initialDataBuf = req.buffer.subrange(0, static_cast<size_t>(probeLen));
   }
 
   // Read CR.
   Result<detail::KvCRReadResult> crResult = makeError(StorageClientCode::kNotInitialized);
-  if (updateAllReplicas) {
-    crResult = co_await readCRMetaAllReplicas(context, crChainId, blobId, req.key, metaReadFlags, initialDataBuf);
+  auto readState = [&]() -> CoTask<void> {
+    if (updateAllReplicas) {
+      crResult = co_await readCRMetaAllReplicas(context, crChainId, blobId, req.key, metaReadFlags, initialDataBuf);
+    } else {
+      crResult = co_await readCR(context, crChainId, blobId, req.key, crReadMask, initialDataBuf, metaReadFlags);
+    }
+  };
+  if (prefetch) {
+    auto sub = context.fork();  // chunkIO is not thread safe
+    co_await folly::coro::collectAll(readState(),
+                                     sub.batchRead({prefetch->reads.begin(), prefetch->reads.end()},
+                                                   true /*failFastIfChainUnavailable*/,
+                                                   context.ioTagCache.readEC,
+                                                   true /*failFastIfBandwidthThrottled*/));
+    sub.chunkIO.flush(sub.ioTagCache);
   } else {
-    crResult = co_await readCR(context, crChainId, blobId, req.key, crReadMask, initialDataBuf, metaReadFlags);
+    co_await readState();
   }
   CO_RETURN_ON_ERROR(crResult);
+  if (prefetch && (!crResult->meta || crResult->meta->storageType != StorageType::EC)) {
+    num_read_ec_prefetch_miss.addSample(1, context.ioTagCache.opTagSet);
+  }
 
   // MetaChunk not found — blob does not exist
   if (!crResult->meta) {
@@ -375,7 +395,8 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
     CO_RETURN_ON_ERROR(dataLen);
     co_return KvBlobReadRsp{std::move(meta), *dataLen};
   } else {
-    CO_RETURN_ON_ERROR(co_await readEC(context, crChainId, blobId, req.key, meta, req.buffer));
+    CO_RETURN_ON_ERROR(
+        co_await readEC(context, crChainId, blobId, req.key, meta, req.buffer, prefetch ? &*prefetch : nullptr));
     auto len = meta.length;
     co_return KvBlobReadRsp{std::move(meta), len};
   }
@@ -725,6 +746,58 @@ CoTryTask<detail::KvCRReadResult> KvCacheClient::readCR(KvExecutionContextWrappe
 }
 
 // ============================================================================
+// prepareEcPrefetch — fragment reads that do not wait for the MetaChunk
+// ============================================================================
+
+std::optional<KvCacheClient::EcPrefetch> KvCacheClient::prepareEcPrefetch(KvExecutionContextWrapper &context,
+                                                                          const KvBlobReadReq &req,
+                                                                          const CrChainSelection &crChain,
+                                                                          const ChunkId &blobId) {
+  const auto &config = context.config;
+  if (!config.ec_read_with_length_hint || req.expectedLength == 0 ||
+      req.expectedLength < config.direct_write_ec_threshold || req.expectedLength > req.buffer.size()) {
+    return std::nullopt;
+  }
+  auto decision = decideEcWrite(config, req.key, crChain.chainId, crChain.index, ecOffsetSeedOf(req.key));
+  if (!decision || (decision->usePerBlob && config.per_blob_ec_rollback)) return std::nullopt;
+  auto group = resolveEcGroup(std::move(decision->group));
+  if (!group) return std::nullopt;
+
+  const auto k = group->group.ecDataFragments;
+  const auto m = group->group.ecParityFragments;
+  EcPrefetch prefetch;
+  prefetch.fragmentLen = KvCacheBlobMeta::fragmentLength(req.expectedLength, k);
+  if (req.buffer.size() < (uint64_t)prefetch.fragmentLen * group->size()) return std::nullopt;
+
+  auto routing = txnClient_->getCurrentRoutingInfo();
+  auto indices = selectFragmentsToRead(*txnClient_,
+                                       *routing->raw(),
+                                       *group,
+                                       k,
+                                       m,
+                                       config.ec_read_extra_fragments,
+                                       folly::Random::randBool(config.ec_read_prefer_data_fragments),
+                                       context.randomSeed);
+  if (!indices) return std::nullopt;
+  prefetch.indices = std::move(*indices);
+  prefetch.group = std::move(*group);
+  auto buffer = req.buffer;
+  prefetch.buffer = std::make_unique<IOBuffer>(buffer);
+  prefetch.quorum = std::make_unique<ReadQuorum>(0);
+  auto ecChunkId = getKvChunkId(blobId, KvECFragmentChunk);
+  prefetch.reads.reserve(prefetch.indices.size());
+  for (auto idx : prefetch.indices) {
+    prefetch.reads.push_back(context.createGet(prefetch.group[idx],
+                                               ecChunkId,
+                                               prefetch.fragmentLen,
+                                               buffer.ptr() + (size_t)idx * prefetch.fragmentLen,
+                                               prefetch.buffer.get()));
+    prefetch.reads.back().quorum = prefetch.quorum.get();
+  }
+  return prefetch;
+}
+
+// ============================================================================
 // readEC — normal EC read path
 // Ref: blob readEC() in blob/ECRead.cc
 // ============================================================================
@@ -734,7 +807,8 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
                                       const ChunkId &blobId,
                                       const KvBlobKey &blobKey,
                                       const KvCacheBlobMeta &meta,
-                                      net::RDMABuf buffer) {
+                                      net::RDMABuf buffer,
+                                      EcPrefetch *prefetch) {
   const auto &config = context.config;
   auto ecGroupResult = resolveReadEcGroup(chainId, meta);
   CO_RETURN_ON_ERROR(ecGroupResult);
@@ -760,43 +834,73 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
   CO_RETURN_ON_ERROR(ecResult);
   auto &ecHelper = *ecResult;
 
-  // Check chain availability and select k+extra fragments to read.
-  auto routing = txnClient_->getCurrentRoutingInfo();
-  auto selectedResult = selectFragmentsToRead(*txnClient_,
-                                              *routing->raw(),
-                                              ecChains,
-                                              k,
-                                              m,
-                                              config.ec_read_extra_fragments,
-                                              folly::Random::randBool(config.ec_read_prefer_data_fragments),
-                                              context.randomSeed);
-  CO_RETURN_ON_ERROR(selectedResult);
-  auto &selectedIndices = *selectedResult;
-
-  // Read selected fragments in parallel.
-  // Use a single shared IOBuffer wrapping the original buffer instead of per-fragment
-  // subranges to avoid N shared_ptr copies and N IOBuffer constructions.
+  std::vector<uint32_t> selectedIndices;
   std::vector<ReadIO> reads;
-  reads.reserve(selectedIndices.size());
-  IOBuffer sharedBuffer(buffer);
-  auto ecChunkId = getKvChunkId(blobId, KvECFragmentChunk);
-
-  // Only k etag-matching fragments are needed to decode; once satisfied, the storage
-  // client stops retrying the remaining reads (they keep their last transient error,
-  // classified as transient below) instead of driving all k+extra to completion.
-  ReadQuorum readQuorum(k, ecGroup.group.etag);
-  for (auto idx : selectedIndices) {
-    uint8_t *data = buffer.ptr() + idx * fragmentLen;
-    reads.push_back(context.createGet(ecChains[idx], ecChunkId, fragmentLen, data, &sharedBuffer));
-    reads.back().quorum = &readQuorum;
+  std::vector<uint32_t> indicesToRead;
+  const auto &predicted = prefetch ? prefetch->group.group : ecGroup.group;
+  const bool prefetched = prefetch && prefetch->fragmentLen == fragmentLen && predicted.sameEcGroup(ecGroup.group) &&
+                          predicted.ecOffset == ecGroup.group.ecOffset &&
+                          predicted.ecEncoding == ecGroup.group.ecEncoding;
+  if (prefetched) {
+    // A missing or mismatching fragment may just be older than the MetaChunk. Read it again before it counts as lost.
+    for (size_t i = 0; i < prefetch->reads.size(); i++) {
+      if (classifyFragmentRead(prefetch->reads[i], ecGroup.group.etag) == ECFragmentReadStatus::kDefinitiveFailure) {
+        indicesToRead.push_back(prefetch->indices[i]);
+      } else {
+        selectedIndices.push_back(prefetch->indices[i]);
+        reads.push_back(std::move(prefetch->reads[i]));
+      }
+    }
+  } else {
+    // Check chain availability and select k+extra fragments to read.
+    auto routing = txnClient_->getCurrentRoutingInfo();
+    auto selectedResult = selectFragmentsToRead(*txnClient_,
+                                                *routing->raw(),
+                                                ecChains,
+                                                k,
+                                                m,
+                                                config.ec_read_extra_fragments,
+                                                folly::Random::randBool(config.ec_read_prefer_data_fragments),
+                                                context.randomSeed);
+    CO_RETURN_ON_ERROR(selectedResult);
+    indicesToRead = std::move(*selectedResult);
   }
 
-  // Do not retry a target that does not respond. The full scan below reads other fragments instead.
-  co_await context.batchRead({reads.begin(), reads.end()},
-                             true /*failFastIfChainUnavailable*/,
-                             context.ioTagCache.readEC,
-                             /*failFastIfBandwidthThrottled=*/true,
-                             /*failFastIfTargetUnavailable=*/true);
+  const auto numGoodPrefetched = std::count_if(reads.begin(), reads.end(), [&](const ReadIO &read) {
+    return classifyFragmentRead(read, ecGroup.group.etag) == ECFragmentReadStatus::kSuccess;
+  });
+  if (prefetch) {
+    auto &recorder =
+        numGoodPrefetched >= k && indicesToRead.empty() ? num_read_ec_prefetch_hit : num_read_ec_prefetch_miss;
+    recorder.addSample(1, context.ioTagCache.opTagSet);
+  }
+  IOBuffer sharedBuffer(buffer);  // reads point to it
+  ReadQuorum readQuorum(k, ecGroup.group.etag, numGoodPrefetched);
+  if (!indicesToRead.empty()) {
+    // Read selected fragments in parallel.
+    // Use a single shared IOBuffer wrapping the original buffer instead of per-fragment
+    // subranges to avoid N shared_ptr copies and N IOBuffer constructions.
+    const auto numPrefetched = reads.size();
+    reads.reserve(numPrefetched + indicesToRead.size());
+    auto ecChunkId = getKvChunkId(blobId, KvECFragmentChunk);
+
+    // Only k etag-matching fragments are needed to decode; once satisfied, the storage
+    // client stops retrying the remaining reads (they keep their last transient error,
+    // classified as transient below) instead of driving all k+extra to completion.
+    for (auto idx : indicesToRead) {
+      uint8_t *data = buffer.ptr() + idx * fragmentLen;
+      reads.push_back(context.createGet(ecChains[idx], ecChunkId, fragmentLen, data, &sharedBuffer));
+      reads.back().quorum = &readQuorum;
+      selectedIndices.push_back(idx);
+    }
+
+    // Do not retry a target that does not respond. The full scan below reads other fragments instead.
+    co_await context.batchRead({reads.begin() + numPrefetched, reads.end()},
+                               true /*failFastIfChainUnavailable*/,
+                               context.ioTagCache.readEC,
+                               /*failFastIfBandwidthThrottled=*/true,
+                               /*failFastIfTargetUnavailable=*/true);
+  }
 
   // Classify read results and build fragment states for potential reconstruct-on-read.
   auto total = (uint32_t)(k + m);

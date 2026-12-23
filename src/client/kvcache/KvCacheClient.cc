@@ -551,6 +551,7 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
     resolved.ec_read_prefer_data_fragments =
         tc.ec_read_prefer_data_fragments().value_or(kvConfig_.ec_read_prefer_data_fragments());
     resolved.ec_read_extra_fragments = tc.ec_read_extra_fragments().value_or(kvConfig_.ec_read_extra_fragments());
+    resolved.ec_read_with_length_hint = tc.ec_read_with_length_hint().value_or(kvConfig_.ec_read_with_length_hint());
     resolved.ec_read_full_scan_fail_fast_if_chain_unavailable =
         kvConfig_.ec_read_full_scan_fail_fast_if_chain_unavailable();
     resolved.read_cr_buffer_size = tc.read_cr_buffer_size().value_or(kvConfig_.read_cr_buffer_size());

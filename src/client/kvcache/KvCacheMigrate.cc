@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cstring>
 #include <fmt/format.h>
-#include <folly/Random.h>
 #include <folly/logging/xlog.h>
 #include <optional>
 #include <unordered_set>
@@ -79,7 +78,7 @@ CoTask<std::vector<Result<KvMigrateRsp>>> KvCacheClient::migrate(const std::stri
   std::vector<BlobWriteCtx> writeCtxs;
   writeCtxs.reserve(reqs.size());
   for (size_t i = 0; i < reqs.size(); i++) {
-    writeCtxs.push_back({Uuid::random().asString(), folly::Random::rand32(), std::nullopt, std::nullopt});
+    writeCtxs.push_back({Uuid::random().asString(), ecOffsetSeedOf(reqs[i].key), std::nullopt, std::nullopt});
   }
 
   auto results = co_await startTransactions<KvBlobMigrateReq, KvMigrateRsp>(

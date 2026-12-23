@@ -52,6 +52,12 @@ reconstruct_write_bandwidth_burst_seconds = 0.2
 # fragments and choose k for better load balancing. Intermediate values mix the two policies.
 ec_read_prefer_data_fragments = 1.0
 
+# Read EC fragments together with the metadata when the request gives the expected length
+# (`ReadRequest.dataLength`). Off by default. Older clients wrote blobs with a random rotation of
+# the EC group, and most of those blobs are read twice. Enable this only when most blobs were
+# written by clients that derive the rotation from the key.
+# ec_read_with_length_hint = false
+
 # Full EC read scan behavior on kChainUnavailable. Retry by default. Set to true to treat
 # the error as permanent and stop immediately. Normally leave this setting unchanged.
 # ec_read_full_scan_fail_fast_if_chain_unavailable = false
@@ -172,6 +178,7 @@ cr_chain_table_version = 1          # CR chain table version
 # preempt_inprogress_write_after = "300s"
 # enable_reconstruct_on_read = 0.0
 # ec_read_prefer_data_fragments = 0.0
+# ec_read_with_length_hint = true
 # read_cr_buffer_size = "4KB"
 # uid = 1001   # Override the UID for quota and permission isolation
 # enable_checksum_on_read = false  # Skip CRC checks on reads for this table

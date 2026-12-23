@@ -2465,9 +2465,11 @@ TEST_F(KvCacheFragmentLossTest, ReconstructOnReadRepairsMissingFragment) {
 
 TEST_F(KvCacheFragmentLossTest, ReadECDoesNotWaitForFailedNode) {
   const size_t serverIdx = crServers_;  // the first EC server
+  auto config = kvConfig_;
+  config.set_ec_read_with_length_hint(true);
   auto storageConfig = storageConfig_;
   storageConfig.retry().set_cooldown_secs_after_failure(60);
-  KvCacheClient client(kvConfig_, storageConfig, *fsClient_->mgmtd_client());
+  KvCacheClient client(config, storageConfig, *fsClient_->mgmtd_client());
   ASSERT_OK(client.start(folly::getGlobalCPUExecutor()));
   SCOPE_EXIT { client.stop(); };
 
@@ -2496,24 +2498,112 @@ TEST_F(KvCacheFragmentLossTest, ReadECDoesNotWaitForFailedNode) {
   collect(num_read_ec_full_scan);
   collect(storage::client::num_retried_ops);
 
-  // Read before mgmtd marks the node as failed.
+  // Read before mgmtd marks the node as failed, with and without a length hint.
+  // A failed hinted read may need no full scan, so start with plain reads until one of them needs it.
   cluster_->killStorage(serverIdx);
+  int64_t numScans = 0;
+  size_t numHinted = 0;
   for (const auto &key : keys) {
     std::fill(bufData.begin(), bufData.end(), 0);
     KvBlobReadReq req(key, rdmaBuf);
+    if (numScans > 0 && numHinted < 24) {
+      numHinted++;
+      req.expectedLength = data.size();
+      KvBlobKey missingKey(key.key + "-missing", key.key + "-missing", 0);
+      KvBlobReadReq missing(missingKey, rdmaBuf);
+      missing.expectedLength = data.size();
+      auto results = folly::coro::blockingWait(client.read(kTestTable, {&missing, 1}, false));
+      ASSERT_OK(results[0]);
+      ASSERT_FALSE(*results[0]);
+    }
     auto results = folly::coro::blockingWait(client.read(kTestTable, {&req, 1}, false));
     ASSERT_OK(results[0]);
     ASSERT_TRUE(*results[0]);
     ASSERT_EQ(memcmp(bufData.data(), data.data(), data.size()), 0);
+    numScans += collect(num_read_ec_full_scan);
   }
 
   // The failed node holds a fragment of every blob. Its targets are not selected once in cooldown.
   const auto numTargets = cluster_->nodeTargets(cluster_->nodeIds()[serverIdx]).size();
-  const auto numScans = collect(num_read_ec_full_scan);
   ASSERT_EQ(collect(storage::client::num_retried_ops), 0);
   ASSERT_GE(numScans, 1);
   ASSERT_LE(numScans, numTargets * storageConfig.retry().max_failures_before_failover());
   ASSERT_OK(cluster_->restartStorage(serverIdx));
+}
+
+// A fragment that the hinted read does not find is still detected and repaired.
+TEST_F(KvCacheFragmentLossTest, HintedReadRepairsMissingFragment) {
+  const size_t serverIdx = crServers_ + ecServers_ - 1;
+  auto stoppedNodeId = cluster_->stopStorage(serverIdx);
+  ASSERT_OK(stoppedNodeId);
+  ASSERT_TRUE(cluster_->waitStorageNodeStatus({*stoppedNodeId}, flat::NodeStatus::HEARTBEAT_FAILED));
+
+  // Without per-blob EC groups, the client always predicts the right group and uses the fragments of the hinted read.
+  KvTableConfig tableConfig;
+  tableConfig.set_chains_per_tree(4);
+  tableConfig.set_cr_chain_table_id(crTableId_);
+  tableConfig.set_cr_chain_table_version(flat::ChainTableVersion(1));
+  // Read all fragments or only as many as needed.
+  std::vector<KvCacheClientConfig> configs(2);
+  std::vector<std::unique_ptr<KvCacheClient>> clients;
+  for (auto &config : configs) {
+    setTableConfig(config, kTestTable, tableConfig);
+    config.set_max_tolerated_failures(1);
+    config.set_ec_read_with_length_hint(true);
+    config.set_ec_read_extra_fragments(&config == &configs[0] ? ecParity_ : 0);
+    clients.push_back(std::make_unique<KvCacheClient>(config, storageConfig_, *fsClient_->mgmtd_client()));
+    ASSERT_OK(clients.back()->start(folly::getGlobalCPUExecutor()));
+  }
+  SCOPE_EXIT {
+    for (auto &client : clients) client->stop();
+  };
+
+  std::vector<uint8_t> data;
+  generateRandomData(data, randomECSize());
+  std::vector<uint8_t> bufData(ecBufSize(data.size(), ecData_, ecParity_));
+  auto rdmaBuf = net::RDMABuf::createFromUserBuffer(bufData.data(), bufData.size());
+  auto missingFragments = [&](const KvBlobKey &key) {
+    auto result = folly::coro::blockingWait(clients[0]->inspect(kTestTable, key, true /*includeECFragments*/));
+    XLOGF_IF(FATAL, !result, "inspect {}", result.error());
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < result->ecFragments.size(); i++) {
+      if (!result->ecFragments[i].etagMatches) missing.push_back(i);
+    }
+    return missing;
+  };
+  std::vector<KvBlobKey> keys;
+  for (size_t i = 0; i < 8; i++) {
+    auto name = fmt::format("hint-loss-{}", i);
+    keys.emplace_back(name, name, 0);
+    memcpy(bufData.data(), data.data(), data.size());
+    KvBlobUpdate update(keys.back(), rdmaBuf, data.size());
+    ASSERT_OK(folly::coro::blockingWait(clients[0]->write(kTestTable, {&update, 1}))[0]);
+  }
+  ASSERT_OK(cluster_->restartStorage(serverIdx));
+  ASSERT_TRUE(cluster_->waitStorageNodeStatus({*stoppedNodeId}));
+  ASSERT_TRUE(cluster_->waitStorageTargetStatus(cluster_->nodeTargets(*stoppedNodeId)));
+
+  for (size_t i = 0; i < keys.size(); i++) {
+    SCOPED_TRACE(i);
+    auto missing = missingFragments(keys[i]);
+    ASSERT_EQ(missing.size(), 1u);
+    // Without extra fragments, the read does not notice that a parity fragment is missing.
+    const bool repaired = i % 2 == 0 || missing[0] < ecData_;
+    // The clients may still have the old routing info, so read again until the fragment is back.
+    for (size_t t = 0; t < 50 && !missing.empty(); t++) {
+      std::fill(bufData.begin(), bufData.end(), 0);
+      KvBlobReadReq req(keys[i], rdmaBuf);
+      req.expectedLength = data.size();
+      auto results = folly::coro::blockingWait(clients[i % 2]->read(kTestTable, {&req, 1}, false));
+      ASSERT_OK(results[0]);
+      ASSERT_TRUE(*results[0]);
+      ASSERT_EQ(memcmp(bufData.data(), data.data(), data.size()), 0);
+      if (!repaired) break;
+      std::this_thread::sleep_for(100_ms);
+      missing = missingFragments(keys[i]);
+    }
+    ASSERT_EQ(missing.empty(), repaired);
+  }
 }
 
 TEST_F(KvCacheFragmentLossTest, ReconstructOnReadDisabled) {
@@ -3238,6 +3328,119 @@ TEST_F(KvCacheClientTest, ReadSmallBufferWithMeta) {
   KvBlobReadReq read(key, net::RDMABuf::createFromUserBuffer(out.data(), out.size()));
   auto rsp = folly::coro::blockingWait(kvClient_->read(kTestTable, {&read, 1}, false));
   ASSERT_ERROR(rsp[0], StorageClientCode::kInvalidArg);
+}
+
+// A length hint lets the client read EC fragments before it knows the MetaChunk. Neither a wrong hint
+// nor a fragment that is missing or replaced meanwhile may change the result.
+TEST_F(KvCacheClientTest, ReadEcWithLengthHint) {
+  const size_t kMax = 1200 * 1024;
+  auto storageCfg = createStorageConfig();
+  // With a CR probe, the DataChunk and the fragments could both be read into the front of the buffer.
+  // With random_mode_select, writers and readers pick the kind of EC group at random, so the prediction is often wrong.
+  for (auto [probeSize, randomGroup] : {std::pair{0_KB, false}, {4_KB, false}, {4_KB, true}}) {
+    SCOPED_TRACE(fmt::format("probe {} random group {}", probeSize, randomGroup));
+    KvCacheClientConfig cfg;
+    KvTableConfig tc;
+    tc.set_chains_per_tree(4);
+    tc.set_cr_chain_table_id(crTableId_);
+    tc.set_cr_chain_table_version(flat::ChainTableVersion(1));
+    tc.set_read_cr_buffer_size(probeSize);
+    tc.set_ec_read_with_length_hint(std::optional<bool>(true));
+    if (randomGroup) enablePerBlobEc(tc, ecTableId_, ecData_, ecParity_);
+    tc.set_overwrite_existing_after(std::optional<Duration>(0_s));
+    tc.set_overwrite_in_progress_after(std::optional<Duration>(0_s));
+    setTableConfig(cfg, kTestTable, tc);
+    auto client = std::make_unique<KvCacheClient>(cfg, storageCfg, *fsClient_->mgmtd_client());
+    ASSERT_OK(client->start(folly::getGlobalCPUExecutor()));
+    auto makeKey = [prefix = fmt::format("hint-{}-{}", size_t(probeSize), randomGroup)](std::string_view suffix) {
+      auto name = fmt::format("{}-{}", prefix, suffix);
+      return KvBlobKey(name, name, 0);
+    };
+    auto numHits = [] {
+      std::vector<monitor::Sample> samples;
+      num_read_ec_prefetch_hit.collectAndClean(samples, false);
+      int64_t sum = 0;
+      for (const auto &sample : samples) sum += sample.number();
+      return sum;
+    };
+    // Reads the blob and checks the data against the checksum in the MetaChunk.
+    auto read = [&](const KvBlobKey &key, uint64_t hint, std::vector<uint8_t> &out) {
+      out.assign(ecBufSize(kMax, ecData_, ecParity_), 0);
+      KvBlobReadReq req(key, net::RDMABuf::createFromUserBuffer(out.data(), out.size()));
+      req.expectedLength = hint;
+      auto rsp = std::move(folly::coro::blockingWait(client->read(kTestTable, {&req, 1}, false))[0]);
+      if (rsp && rsp->has_value()) {
+        EXPECT_EQ(storage::ChecksumInfo::create(storage::ChecksumType::CRC32C, out.data(), (*rsp)->dataLength).value,
+                  (*rsp)->meta.checksum);
+      }
+      return rsp;
+    };
+    auto write = [&](const KvBlobKey &key, size_t size, std::vector<uint8_t> &data) {
+      generateRandomData(data, size);
+      std::vector<uint8_t> buf(ecBufSize(size, ecData_, ecParity_));
+      memcpy(buf.data(), data.data(), size);
+      KvBlobUpdate update(key, net::RDMABuf::createFromUserBuffer(buf.data(), buf.size()), size);
+      return folly::coro::blockingWait(client->write(kTestTable, {&update, 1}))[0];
+    };
+    std::vector<uint8_t> data, out;
+    for (size_t size : {size_t{1000}, size_t{64} << 10, (size_t{300} << 10) + 1, size_t{1} << 20}) {
+      auto key = makeKey(std::to_string(size));
+      for (uint64_t hint : {uint64_t{0}, uint64_t{size}}) {
+        auto miss = read(key, hint, out);
+        ASSERT_OK(miss);
+        ASSERT_FALSE(miss->has_value());
+      }
+      ASSERT_OK(write(key, size, data));
+      numHits();
+      for (uint64_t hint : {uint64_t{size},
+                            uint64_t{0},
+                            uint64_t{1},
+                            uint64_t{size - 1},
+                            uint64_t{size + 1},
+                            uint64_t{size * 2},
+                            uint64_t{100} << 10,
+                            uint64_t{1} << 40}) {
+        SCOPED_TRACE(fmt::format("size {} hint {}", size, hint));
+        auto rsp = read(key, hint, out);
+        ASSERT_OK(rsp);
+        ASSERT_TRUE(rsp->has_value());
+        ASSERT_EQ((*rsp)->dataLength, size);
+        ASSERT_EQ(memcmp(out.data(), data.data(), size), 0);
+        if (hint == size && !randomGroup) ASSERT_EQ(numHits(), size >= 64_KB ? 1 : 0);
+      }
+    }
+    // Readers race with a writer that replaces the blob, first with EC blobs only, then with CR and EC in turn.
+    const size_t size = 200 << 10;
+    for (size_t otherSize : {size, size_t{40} << 10}) {
+      SCOPED_TRACE(fmt::format("other size {}", otherSize));
+      auto key = makeKey(fmt::format("race-{}", otherSize));
+      ASSERT_OK(write(key, size, data));
+      std::atomic<bool> stop{false};
+      std::atomic<size_t> hits{0};
+      std::vector<std::thread> readers;
+      for (size_t t = 0; t < 4; t++) {
+        readers.emplace_back([&]() {
+          std::vector<uint8_t> mine;
+          while (!stop) {
+            auto rsp = read(key, size, mine);
+            if (rsp && rsp->has_value()) hits++;  // the blob is invisible while it is replaced
+          }
+        });
+      }
+      size_t replaced = 0;
+      for (size_t i = 0; i < 50; i++) replaced += bool(write(key, i % 2 ? size : otherSize, data));
+      stop = true;
+      for (auto &t : readers) t.join();
+      EXPECT_GT(hits.load(), 0u);
+      EXPECT_GT(replaced, 0u);
+      ASSERT_OK(write(key, size, data));
+      auto rsp = read(key, size, out);
+      ASSERT_OK(rsp);
+      ASSERT_TRUE(rsp->has_value());
+      ASSERT_EQ(memcmp(out.data(), data.data(), size), 0);
+    }
+    client->stop();
+  }
 }
 
 TEST_F(KvCacheClientTest, RemoveForceCRFaultInjection) {

@@ -57,6 +57,7 @@ CoTryTask<Dispatcher::OutputTable> handle(IEnv &ienv,
   fmt::println("  enable_reconstruct_on_read:     {}", tc.enable_reconstruct_on_read);
   fmt::println("  ec_read_prefer_data_fragments:  {}", tc.ec_read_prefer_data_fragments);
   fmt::println("  ec_read_extra_fragments:        {}", tc.ec_read_extra_fragments);
+  fmt::println("  ec_read_with_length_hint:       {}", tc.ec_read_with_length_hint);
   fmt::println("  max_meta_chunk_size:            {}", static_cast<uint64_t>(tc.max_meta_chunk_size));
 
   fmt::println("  per_blob_ec_rollback:            {}", tc.per_blob_ec_rollback);

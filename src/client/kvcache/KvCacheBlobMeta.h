@@ -292,7 +292,9 @@ struct KvCacheBlobMeta {
   /// Compute the length of each EC fragment for a given data-fragment count k.
   /// k comes from the EC group used to read (see KvCacheClient::ResolvedEcGroup);
   /// length is blob-level so the fragment length is ALIGN_UPPER(length, k) / k.
-  uint32_t fragmentLength(uint8_t k) const {
+  uint32_t fragmentLength(uint8_t k) const { return fragmentLength(length, k); }
+
+  static uint32_t fragmentLength(uint64_t length, uint8_t k) {
     XLOGF_IF(FATAL, !k, "Invalid EC args");
     return ALIGN_UPPER(length, k) / k;
   }

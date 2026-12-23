@@ -34,9 +34,10 @@ inline hf3fs::kvcache::KvBlobReadReq toCheckReq(const BlobKey &k) {
 }
 
 inline hf3fs::kvcache::KvBlobReadReq toInnerType(ReadRequest &req) {
-  // Note: the underlying gets the length from CR, so the request doesn't carry it.
   // buf may be absent — a zero-length blob has no data to read into.
-  return hf3fs::kvcache::KvBlobReadReq(toInnerType(req.key), req.buf ? req.buf->rdmaBuf : net::RDMABuf{});
+  hf3fs::kvcache::KvBlobReadReq inner(toInnerType(req.key), req.buf ? req.buf->rdmaBuf : net::RDMABuf{});
+  inner.expectedLength = req.dataLength;  // only a hint, the actual length comes from the MetaChunk
+  return inner;
 }
 
 inline hf3fs::kvcache::KvBlobUpdate toInnerType(WriteRequest &req) {
