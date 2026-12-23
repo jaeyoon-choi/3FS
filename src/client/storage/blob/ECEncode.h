@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,11 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
                                                                            net::RDMABuf &buffer,
                                                                            std::vector<net::RDMABuf> parityBufs,
                                                                            ChecksumType checksumType);
+
+// The checksum of the first `length` bytes of the data, computed from the fragments that encodeFragments() returned.
+// Only the bytes of a padded fragment are read again.
+ChecksumInfo dataChecksumFromFragments(std::span<const std::pair<net::RDMABuf, ChecksumInfo>> fragments,
+                                       uint64_t length);
 
 // The m parity buffers right after the k data fragments of `buffer`, i.e. the slices of
 // buffer[k * fragmentLength, (k + m) * fragmentLength), for encodeFragments() when `buffer`

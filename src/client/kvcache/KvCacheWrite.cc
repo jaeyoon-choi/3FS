@@ -259,7 +259,6 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
                                blobId,
                                blob,
                                newEtag,
-                               writeCtx.ensureChecksum(blob.buffer.ptr(), blob.dataLength),
                                writeCtx,
                                std::move(crResult->meta),
                                std::move(crResult->gcInfo));
@@ -527,7 +526,6 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
                                                   const ChunkId &blobId,
                                                   KvBlobUpdate &blob,
                                                   const ETag &newEtag,
-                                                  const ChecksumInfo &dataChecksum,
                                                   BlobWriteCtx &writeCtx,
                                                   std::optional<KvCacheBlobMeta> existingMeta,
                                                   std::optional<KvCacheGcInfo> existingGcInfo) {
@@ -657,6 +655,9 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
   // Step 2: EC encode
   auto fragments = ecEncode(blob.dataLength, encodingArgs, blob.buffer);
   CO_RETURN_ON_ERROR(fragments);
+  if (!writeCtx.dataChecksum) {
+    writeCtx.dataChecksum = storage::client::blob::dataChecksumFromFragments(*fragments, blob.dataLength);
+  }
 
   // Step 3: Write EC fragments (with retry logic).
   // expectedTags is PER-CHAIN: each target chain's best guess of the etag currently on
@@ -681,7 +682,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
   {
     auto parentKeyStr = blob.parentKey ? blob.parentKey->key : std::string();
     auto meta = KvCacheBlobMeta::createEC(blob.dataLength,
-                                          dataChecksum.value,
+                                          writeCtx.dataChecksum->value,
                                           encodingArgs,
                                           blob.key.root,
                                           blob.key.depth,

@@ -17,9 +17,11 @@
 
 #include "client/kvcache/KvCacheClient.h"
 #include "client/storage/StorageClient.h"
+#include "client/storage/blob/ECEncode.h"
 #include "common/utils/Coroutine.h"
 #include "common/utils/FaultInjection.h"
 #include "common/utils/Result.h"
+#include "erasure_coding/IsalErasureCodeHelper.h"
 #include "fbs/mgmtd/MgmtdTypes.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/Cluster.h"
@@ -260,6 +262,42 @@ uint32_t KvCacheClientTest::crServers_;
 uint32_t KvCacheClientTest::ecData_;
 uint32_t KvCacheClientTest::ecParity_;
 uint32_t KvCacheClientTest::ecServers_;
+
+// The striped encoding returns the same parity and checksums as an encoding in one call.
+TEST_F(KvCacheClientTest, EncodeFragmentsMatchesReference) {
+  for (auto [k, m] : std::vector<std::pair<uint32_t, uint32_t>>{{10, 2}, {4, 2}, {1, 1}}) {
+    const EncodingArgs args{EncodingType::ISA_L_RS_CAUCHY, k, m};
+    for (size_t size : {size_t{1}, size_t{99}, size_t{65536}, size_t{327681}, size_t{1} << 20, size_t{4194303}}) {
+      const uint32_t len = (size + k - 1) / k;
+      std::vector<uint8_t> mem(size_t{len} * (k + m), 0);
+      generateRandomData(mem, mem.size());
+      auto expected = mem;
+      std::fill(expected.begin() + size, expected.begin() + size_t{len} * k, 0);
+      std::vector<uint8_t *> ptrs;
+      for (size_t f = 0; f < k + m; f++) ptrs.push_back(expected.data() + f * len);
+      auto helper = erasure_coding::IsalErasureCodeHelper::getOrCreate(args);
+      ASSERT_OK(helper);
+      ASSERT_OK((*helper)->encode(len, ptrs.data(), ptrs.data() + k));
+
+      auto buf = net::RDMABuf::createFromUserBuffer(mem.data(), mem.size());
+      for (auto type : {ChecksumType::CRC32C, ChecksumType::CRC32, ChecksumType::NONE}) {
+        std::fill(mem.begin() + size_t{len} * k, mem.end(), 0);
+        auto parity = storage::client::blob::tailParityBufs(args, size, buf);
+        ASSERT_OK(parity);
+        auto fragments = storage::client::blob::encodeFragments(args, size, buf, std::move(*parity), type);
+        ASSERT_OK(fragments);
+        ASSERT_EQ(mem, expected);
+        ASSERT_EQ(fragments->size(), k + m);
+        for (size_t f = 0; f < k + m; f++) {
+          ASSERT_EQ((*fragments)[f].second, ChecksumInfo::create(type, ptrs[f], len)) << f;
+        }
+        ASSERT_EQ(storage::client::blob::dataChecksumFromFragments(*fragments, size),
+                  ChecksumInfo::create(type, expected.data(), size))
+            << size;
+      }
+    }
+  }
+}
 
 // Write a small blob (CR path), then read it back and verify data.
 TEST_F(KvCacheClientTest, WriteCRThenRead) {

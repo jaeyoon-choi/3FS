@@ -1711,7 +1711,6 @@ class KvCacheClient {
                                      const ChunkId &blobId,
                                      KvBlobUpdate &blob,
                                      const ETag &newEtag,
-                                     const ChecksumInfo &dataChecksum,
                                      BlobWriteCtx &writeCtx,
                                      std::optional<KvCacheBlobMeta> existingMeta,
                                      std::optional<KvCacheGcInfo> existingGcInfo);
