@@ -412,6 +412,23 @@ std::vector<Op *> StorageClientImpl::selectRoutingTargetForOps(ClientRequestCont
   return targetedOps;
 }
 
+bool StorageClientImpl::chainInCooldown(ChainId chainId) const {
+  auto routingInfo = currentRoutingInfo_.load(std::memory_order_acquire);
+  const auto &chains = routingInfo->slimRoutingInfo.chains;
+  auto it = chains.find(chainId);
+  if (it == chains.end() || it->second.servingTargets.empty()) return false;
+
+  const auto &chain = it->second;
+  auto nowMs = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(UtcClock::now().time_since_epoch()).count());
+  auto cooldownMs = static_cast<uint64_t>(config_.retry().cooldown_secs_after_failure()) * 1000;
+  return std::all_of(chain.servingTargets.begin(), chain.servingTargets.end(), [&](const SlimTargetInfo &target) {
+    auto state = targetFailureState_.find(std::make_tuple(target.targetId, chain.chainId, chain.version));
+    return state != targetFailureState_.end() && state->second.cooldownStartTimeMs != 0 &&
+           state->second.cooldownStartTimeMs + cooldownMs > nowMs;
+  });
+}
+
 template <OpType Op>
 bool isLatestRoutingInfo(std::shared_ptr<hf3fs::client::RoutingInfo const> currentRoutingInfo,
                          const std::vector<Op *> &ops) {

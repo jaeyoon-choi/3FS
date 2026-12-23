@@ -38,9 +38,11 @@ ECFragmentReadStatus classifyFragmentRead(const ReadIO &read, const ETag &expect
 /// Check chain availability and select k+extra fragments to read.
 /// Prefers data fragments (indices < k) when preferDataFragments is true,
 /// otherwise randomly shuffles using randomSeed.
+/// Chains in cooldown are used only if the other chains are fewer than k.
 /// Returns error if fewer than k chains are available.
 template <typename ECChainsT>
-Result<std::vector<uint32_t>> selectFragmentsToRead(const flat::RoutingInfo &routingInfo,
+Result<std::vector<uint32_t>> selectFragmentsToRead(const storage::client::StorageClientImpl &storageClient,
+                                                    const flat::RoutingInfo &routingInfo,
                                                     const ECChainsT &ecChains,
                                                     uint8_t k,
                                                     uint8_t m,
@@ -63,30 +65,19 @@ Result<std::vector<uint32_t>> selectFragmentsToRead(const flat::RoutingInfo &rou
                         k);
   }
 
-  auto extra = std::min(extraFragments, (uint32_t)m);
-  auto numToRead = std::min((uint32_t)k + extra, (uint32_t)availableIndices.size());
-
-  std::vector<uint32_t> selectedIndices;
-  selectedIndices.reserve(numToRead);
-
-  if (preferDataFragments) {
-    for (auto idx : availableIndices) {
-      if (idx < k && selectedIndices.size() < numToRead) {
-        selectedIndices.push_back(idx);
-      }
-    }
-    for (auto idx : availableIndices) {
-      if (idx >= k && selectedIndices.size() < numToRead) {
-        selectedIndices.push_back(idx);
-      }
-    }
-  } else {
+  // availableIndices is sorted, so data fragments come first unless it is shuffled.
+  if (!preferDataFragments) {
     std::mt19937 rng(randomSeed);
     std::shuffle(availableIndices.begin(), availableIndices.end(), rng);
-    selectedIndices.assign(availableIndices.begin(), availableIndices.begin() + numToRead);
   }
+  auto cooldownBegin = std::stable_partition(availableIndices.begin(), availableIndices.end(), [&](uint32_t idx) {
+    return !storageClient.chainInCooldown(ecChains[idx]);
+  });
+  auto numHealthy = (uint32_t)(cooldownBegin - availableIndices.begin());
 
-  return selectedIndices;
+  auto extra = std::min(extraFragments, (uint32_t)m);
+  availableIndices.resize(std::min((uint32_t)k + extra, std::max((uint32_t)k, numHealthy)));
+  return availableIndices;
 }
 
 /// Select k fragments from matchedIndices (preferring data fragments), then EC-decode
@@ -771,7 +762,8 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
 
   // Check chain availability and select k+extra fragments to read.
   auto routing = txnClient_->getCurrentRoutingInfo();
-  auto selectedResult = selectFragmentsToRead(*routing->raw(),
+  auto selectedResult = selectFragmentsToRead(*txnClient_,
+                                              *routing->raw(),
                                               ecChains,
                                               k,
                                               m,
@@ -799,10 +791,12 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
     reads.back().quorum = &readQuorum;
   }
 
+  // Do not retry a target that does not respond. The full scan below reads other fragments instead.
   co_await context.batchRead({reads.begin(), reads.end()},
                              true /*failFastIfChainUnavailable*/,
                              context.ioTagCache.readEC,
-                             /*failFastIfBandwidthThrottled=*/true);
+                             /*failFastIfBandwidthThrottled=*/true,
+                             /*failFastIfTargetUnavailable=*/true);
 
   // Classify read results and build fragment states for potential reconstruct-on-read.
   auto total = (uint32_t)(k + m);
@@ -922,49 +916,65 @@ CoTryTask<void> KvCacheClient::readECWithFullScan(KvExecutionContextWrapper &con
 
   // Read remaining fragments: those that are kNotRead or kTransientError.
   // Use a single shared IOBuffer wrapping the original buffer instead of per-fragment subranges.
-  auto routing = txnClient_->getCurrentRoutingInfo();
-  std::vector<ReadIO> reads;
-  std::vector<uint32_t> readIndices;
   IOBuffer sharedBuffer(buffer);
   auto ecChunkId = getKvChunkId(blobId, KvECFragmentChunk);
 
-  // k matching fragments are needed in total; those from the normal path already count.
-  ReadQuorum readQuorum(k, ecGroup.group.etag, matchedIndices.size());
-  for (uint32_t i = 0; i < total; i++) {
-    auto st = fragmentStates[i].status;
-    if (st == ECFragmentReadStatus::kSuccess || st == ECFragmentReadStatus::kDefinitiveFailure) {
-      continue;
+  auto collectFragments = [&](bool includeFailed) {
+    auto routing = txnClient_->getCurrentRoutingInfo();
+    std::vector<uint32_t> indices;
+    for (uint32_t i = 0; i < total; i++) {
+      auto st = fragmentStates[i].status;
+      if (st == ECFragmentReadStatus::kSuccess || st == ECFragmentReadStatus::kDefinitiveFailure) continue;
+      if (!hf3fs::storage::client::blob::chainAvailable(*routing->raw(), ecChains[i])) continue;
+      bool failed = st == ECFragmentReadStatus::kTransientError || txnClient_->chainInCooldown(ecChains[i]);
+      if (includeFailed || !failed) indices.push_back(i);
     }
-    if (!hf3fs::storage::client::blob::chainAvailable(*routing->raw(), ecChains[i])) {
-      continue;
-    }
-    uint8_t *data = buffer.ptr() + i * fragmentLen;
-    reads.push_back(context.createGet(ecChains[i], ecChunkId, fragmentLen, data, &sharedBuffer));
-    reads.back().quorum = &readQuorum;
-    readIndices.push_back(i);
-  }
+    return indices;
+  };
 
-  if (!reads.empty()) {
-    co_await context.batchRead({reads.begin(), reads.end()},
-                               config.ec_read_full_scan_fail_fast_if_chain_unavailable /*failFastIfChainUnavailable*/,
-                               context.ioTagCache.readECFullScan,
-                               /*failFastIfBandwidthThrottled=*/true);
-  }
+  // A fragment that failed with a transient error may be on a dead node. If the unread fragments can
+  // complete the blob, read only them first. Retry the failed ones only if that is not enough.
+  bool includeFailed = matchedIndices.size() + collectFragments(false).size() < k;
+  while (true) {
+    auto readIndices = collectFragments(includeFailed);
+    std::vector<ReadIO> reads;
+    reads.reserve(readIndices.size());
 
-  // Classify newly-read fragments
-  for (size_t readIdx = 0; readIdx < reads.size(); readIdx++) {
-    auto i = readIndices[readIdx];
-    auto readStatus = classifyFragmentRead(reads[readIdx], ecGroup.group.etag);
-    fragmentStates[i].status = readStatus;
-    if (readStatus == ECFragmentReadStatus::kSuccess) {
-      matchedIndices.push_back(i);
-      fragmentStates[i].currentEtag = ecGroup.group.etag;
-      fragmentStates[i].ioChecksum = reads[readIdx].result.checksum;
-    } else if (readStatus == ECFragmentReadStatus::kDefinitiveFailure) {
-      fragmentStates[i].currentEtag = reads[readIdx].success() ? reads[readIdx].result.etag : ETag();
-      needsReconstruct = true;
-      permanentlyBadCount++;
+    // k matching fragments are needed in total; those already read count.
+    ReadQuorum readQuorum(k, ecGroup.group.etag, matchedIndices.size());
+    for (auto i : readIndices) {
+      uint8_t *data = buffer.ptr() + i * fragmentLen;
+      reads.push_back(context.createGet(ecChains[i], ecChunkId, fragmentLen, data, &sharedBuffer));
+      reads.back().quorum = &readQuorum;
     }
+
+    if (!reads.empty()) {
+      co_await context.batchRead(
+          {reads.begin(), reads.end()},
+          !includeFailed || config.ec_read_full_scan_fail_fast_if_chain_unavailable /*failFastIfChainUnavailable*/,
+          context.ioTagCache.readECFullScan,
+          /*failFastIfBandwidthThrottled=*/true,
+          /*failFastIfTargetUnavailable=*/!includeFailed);
+    }
+
+    // Classify newly-read fragments
+    for (size_t readIdx = 0; readIdx < reads.size(); readIdx++) {
+      auto i = readIndices[readIdx];
+      auto readStatus = classifyFragmentRead(reads[readIdx], ecGroup.group.etag);
+      fragmentStates[i].status = readStatus;
+      if (readStatus == ECFragmentReadStatus::kSuccess) {
+        matchedIndices.push_back(i);
+        fragmentStates[i].currentEtag = ecGroup.group.etag;
+        fragmentStates[i].ioChecksum = reads[readIdx].result.checksum;
+      } else if (readStatus == ECFragmentReadStatus::kDefinitiveFailure) {
+        fragmentStates[i].currentEtag = reads[readIdx].success() ? reads[readIdx].result.etag : ETag();
+        needsReconstruct = true;
+        permanentlyBadCount++;
+      }
+    }
+
+    if (matchedIndices.size() >= k || permanentlyBadCount > m || includeFailed) break;
+    includeFailed = true;
   }
 
   if (matchedIndices.size() < k) {

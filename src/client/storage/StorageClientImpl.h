@@ -752,6 +752,9 @@ class StorageClientImpl : public StorageClient {
     return convertRoutingInfo(currentRoutingInfo_.load(std::memory_order_acquire));
   }
 
+  /// True if all serving targets of the chain recently failed and are in cooldown.
+  bool chainInCooldown(ChainId chainId) const;
+
  protected:
   struct ReadBatchParams {
     std::shared_ptr<const hf3fs::client::RoutingInfo> routingInfo;
@@ -1267,6 +1270,10 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
             requestCtx.userCallId);
     }
 
+    // Do this also if nothing is left to retry, so that the next call does not use the same routing.
+    if (staleRoutingInfo)
+      co_await mgmtdClient_.refreshRoutingInfo(/*force=*/false, "storage_client_retry", /*async=*/true);
+
     if (remainingOps.empty()) {
       XLOGF_IF(INFO,
                retryCount > 0,
@@ -1303,8 +1310,6 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
           requestCtx.userInfo.gid,
           requestCtx.userCallId);
 
-    if (staleRoutingInfo)
-      co_await mgmtdClient_.refreshRoutingInfo(/*force=*/false, "storage_client_retry", /*async=*/true);
     if (sleepTime.count() > 0) co_await folly::coro::sleep(sleepTime);
   }
 }
